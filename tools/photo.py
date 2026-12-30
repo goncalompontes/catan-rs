@@ -13,7 +13,7 @@ scan.json holds pixel positions in the photo as displayed (after its EXIF rotati
    "pieces": [["red", "settle", 755, 475], ["red", "road", 720, 540], ["blue", "city", 1, 2], ...],
    "robber": [1060, 935]}
 Hexes: L wood, B brick, S sheep, W wheat, O ore, D desert, with the number; click the middle of the number token.
-Pieces: the middle of the piece's base. Ports: the ratio label or the ship. Needs Pillow and numpy.
+Pieces: the middle of the piece's base. A road may also be given by its two ends: ["red", "road", x1, y1, x2, y2]. Ports: the ratio label or the ship. Needs Pillow and numpy.
 """
 import json, math, os, subprocess, sys
 import numpy as np
@@ -108,26 +108,53 @@ def fit(scan, tiles=None):
         print(f"# CHECK hex position {hx[h]} looks off by {err:.2f} hex sizes")
     return idx, H, np.linalg.inv(H)
 
-def snap(H, xy, table, what, limit=0.42):
+def snap(H, xy, table, what, prefer=()):
+    """Nearest place, a warning if it was a close call. A close call goes to a place in `prefer`, if one is in reach."""
     p = go(H, xy)
     d = sorted((math.dist(p, q), c) for c, q in table.items())
+    if d[1][0] - d[0][0] < 0.25 and d[0][1] not in prefer:
+        for x in d[1:3]:
+            if x[1] in prefer and x[0] - d[0][0] < 0.25:
+                d.remove(x); d.insert(0, x); break
     note = ""
-    if d[0][0] > limit or d[1][0] - d[0][0] < 0.25:
-        note = f"unsure: {what} at {list(xy)} is {d[0][0]:.2f} from {d[0][1]} and {d[1][0]:.2f} from {d[1][1]}"
+    if d[0][0] > 0.45 or (abs(d[1][0] - d[0][0]) < 0.12 and d[0][1] not in prefer):
+        note = f"unsure: {what} at {[round(v) for v in xy]} could be {d[0][1]} or {d[1][1]}"
     return d[0][1], note
 
-def read_scan(scan, H):
+def snap_road(H, ends, what, prefer=()):
+    """A road given by both of its ends."""
+    a, b = go(H, ends[:2]), go(H, ends[2:])
+    def off(c):
+        p, q = SIDE[c]
+        return min(math.dist(a, p) + math.dist(b, q), math.dist(a, q) + math.dist(b, p)) / 2
+    d = sorted((off(c) - (0.1 if c in prefer else 0), c) for c in SIDE)
+    return d[0][1], "" if d[1][0] - d[0][0] > 0.12 else f"unsure: {what} could be {d[0][1]} or {d[1][1]}"
+
+def read_scan(scan, H, record=None):
     seen, notes = {}, []
-    for who, what, x, y in scan.get("pieces", []):
-        if what not in ("settle", "city", "road"):
-            stop(f"a piece is settle, city or road, not {what!r}")
-        code, note = snap(H, (x, y), MID if what == "road" else CORNER, f"{who} {what}")
+    def put(kind, code, who, what, note):
         if note:
             notes.append(note)
-        key = ("side" if what == "road" else "corner", code)
-        if key in seen:
-            notes.append(f"two pieces on {code}: {who} {what} and {' '.join(seen[key])}")
-        seen[key] = (who, what)
+        if (kind, code) in seen:
+            notes.append(f"two pieces on {code}: {who} {what} and {' '.join(seen[(kind, code)])}")
+        seen[(kind, code)] = (who, what)
+    pieces = scan.get("pieces", [])
+    for who, what, *xy in pieces:
+        if what not in ("settle", "city", "road"):
+            stop(f"a piece is settle, city or road, not {what!r}")
+        if what != "road":
+            mine = {c for (k, c), v in (record or {}).items() if k == "corner" and v[0] == who}
+            put("corner", *(lambda r: (r[0], who, what, r[1]))(snap(H, xy, CORNER, f"{who} {what}", mine)))
+    # clear roads first, so the doubtful ones can lean on the network they must belong to
+    def doubt(p):
+        q = go(H, p[2:4]); d = sorted(math.dist(q, m) for m in MID.values()); return d[0] - d[1]
+    for who, _, *xy in sorted((p for p in pieces if p[1] == "road"), key=doubt):
+        mine = {c for (k, c), v in (record or {}).items() if k == "side" and v[0] == who}
+        if not mine:
+            net = {CORNER[c] for (k, c), v in seen.items() if k == "corner" and v[0] == who} | {e for (k, c), v in seen.items() if k == "side" and v[0] == who for e in SIDE[c]}
+            mine = {c for c, e in SIDE.items() if (e[0] in net or e[1] in net) and ("side", c) not in seen}
+        code, note = snap_road(H, xy, f"{who} road", mine) if len(xy) == 4 else snap(H, xy, MID, f"{who} road", mine)
+        put("side", code, who, "road", note)
     return seen, notes
 
 def catan(*a):
@@ -205,7 +232,7 @@ def main():
     record = {("corner", c["code"]): (c["who"], c["what"]) for c in b["corners"] if c["who"]}
     record.update({("side", s["code"]): (s["who"], "road") for s in b["sides"] if s["who"]})
     if a[0] == "read":
-        seen, notes = read_scan(scan, H)
+        seen, notes = read_scan(scan, H, record)
         same = True
         for k, v in seen.items():
             if k not in record:

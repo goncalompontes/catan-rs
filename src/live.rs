@@ -462,6 +462,9 @@ impl<'a> Game<'a> {
             }
             x => return Err(format!("unknown event '{x}'. Events: roll, discard, robber, build, buy, play, trade, refused, bank, end, fix, note")),
         }
+        // there are only 19 of each card in the box
+        let np = self.np();
+        self.weigh(|w| (0..5).all(|i| (0..np).map(|q| w.hand[q].get(i) as u32).sum::<u32>() <= 19) as u8 as f32);
         self.tidy();
         self.sync();
         self.sim.rebuild();

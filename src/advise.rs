@@ -15,7 +15,9 @@ const LATE: usize = 12;
 struct Dealt { hand: [Cards; 4], dev: [Cards; 4], bank: Cards, deck: [u8; 25], deck_n: u8 }
 pub struct Table<'a> { base: Sim<'a>, deals: Vec<Dealt>, mean: [F8; 4], stage: Stage, cur: usize, first: usize, hero: usize,
     /// how much a near miss counts, next to 1 for a win
-    near: f32 }
+    near: f32,
+    /// how often you win from here, and games played per second
+    pub chance: f64, speed: f64 }
 
 #[derive(Clone, Debug)]
 pub struct Choice { pub mv: Move, pub extra: u8, pub plan: usize, pub win: f64, /// behind the best by this much, and its standard error
@@ -37,10 +39,13 @@ impl<'a> Table<'a> {
         base.rebuild();
         // what an opponent bought this turn is unknown, so do not mark a guess as unplayable
         if g.cur != g.hero() { base.s.fresh = Cards(0); }
-        let mut t = Table { base, deals, mean, stage: g.stage, cur: g.cur, first: g.first, hero: g.hero(), near: 0.0 };
+        let mut t = Table { base, deals, mean, stage: g.stage, cur: g.cur, first: g.first, hero: g.hero(), near: 0.0, chance: 0.0, speed: 0.0 };
         // Wins alone say little when they are rare, so also look at how close you came. The more often you
         // win, the less that counts.
-        let p = (0..2048u64).into_par_iter().map(|i| (t.play(None, NONE, &[], (1 << 34) + i) >= 1.0) as u32).sum::<u32>() as f32 / 2048.0;
+        let t0 = Instant::now();
+        let p = (0..1024u64).into_par_iter().map(|i| (t.play(None, NONE, &[], (1 << 34) + i) >= 1.0) as u32).sum::<u32>() as f32 / 1024.0;
+        t.speed = 1024.0 / t0.elapsed().as_secs_f64().max(1e-6);
+        t.chance = p as f64;
         t.near = 0.35 * (-p / 0.08).exp();
         t
     }
@@ -158,12 +163,32 @@ impl<'a> Table<'a> {
         r
     }
 
+    /// The runners-up worth showing, each compared with the recommended move in games nobody was selected on.
+    fn compare(&self, r: &[Choice], plans: &[Vec<Goal>], secs: f64) -> Vec<Choice> {
+        let mut pick: Vec<&Choice> = vec![];
+        let mut kinds = [0; 2];
+        for x in &r[1..] {
+            // a turn has dozens of possible offers and robber targets: a couple are enough
+            let k = match x.mv { Move::Offer(..) => 0, _ => 1 };
+            kinds[k] += 1;
+            if kinds[k] <= [2, 4][k] { pick.push(x); }
+            if pick.len() == 4 { break; }
+        }
+        if pick.is_empty() { return vec![]; }
+        let n = ((secs * self.speed / (pick.len() + 1) as f64) as u64).clamp(512, 60_000);
+        let run = |c: &Choice| -> Vec<f32> { (0..n).into_par_iter().map(|i| self.play(Some(c.mv), c.extra, &plans[c.plan], (1 << 37) + i)).collect() };
+        let a = run(&r[0]);
+        let mut o: Vec<Choice> = pick.into_iter().map(|x| { let (d, se) = gap(&a, &run(x)); Choice { gap: d, se, ..x.clone() } }).collect();
+        o.sort_by(|a, b| a.gap.partial_cmp(&b.gap).unwrap());
+        o
+    }
+
     /// Plays all candidates in growing batches until time runs out. Best first.
     pub fn race(&self, cands: &[(Move, u8, usize)], plans: &[Vec<Goal>], secs: f64, offset: u64) -> Vec<Choice> {
         let t0 = Instant::now();
         let mut u: Vec<Vec<f32>> = vec![vec![]; cands.len()];
         let mut live: Vec<usize> = (0..cands.len()).collect();
-        let mut size = 128usize;
+        let mut size = (((secs * self.speed / 3.0) as usize / cands.len().max(1)) / 64 * 64).clamp(64, 1024);
         loop {
             let from = u[live[0]].len();
             let jobs: Vec<(usize, usize)> = live.iter().flat_map(|c| (0..size / 64).map(move |k| (*c, from + 64 * k))).collect();
@@ -191,17 +216,20 @@ impl<'a> Table<'a> {
         r
     }
 
-    /// A few good long-term plans to follow after the move.
+    /// A few good long-term plans to follow after the move. The first is the one to trust: free play,
+    /// unless a plan beats it clearly in fresh games.
     pub fn plans(&self, g: &Game, secs: f64) -> Vec<Vec<Goal>> {
-        let t0 = Instant::now();
         let h = self.hero;
-        let mut out: Vec<(f64, Vec<Goal>)> = vec![];
-        if matches!(self.stage, Stage::Draft(..) | Stage::Over(_)) { return vec![vec![]]; }
+        let budget = secs * self.speed;
+        if matches!(self.stage, Stage::Draft(..) | Stage::Over(_)) || budget < 4000.0 { return vec![vec![]]; }
         let spots = crate::reachable(g.sim.t, &g.sim.s, h, g.st.rules, 3);
         let own: Vec<u8> = (0..NN as u8).filter(|n| g.sim.s.sett[h] >> n & 1 == 1).collect();
+        let score = |p: &Vec<Goal>, from: u64, n: u64| -> Vec<f32> { (from..from + n).into_par_iter().map(|i| self.play(None, NONE, p, i)).collect() };
+        let depths = if budget < 40_000.0 { 2 } else { 4 };
+        let each = 0.75 * budget / depths as f64;
         let mut beam: Vec<Vec<Goal>> = vec![vec![]];
-        let score = |p: &Vec<Goal>, from: u64, n: u64| (from..from + n).into_par_iter().map(|i| self.play(None, NONE, p, (1 << 33) + i) as f64).sum::<f64>() / n as f64;
-        for depth in 0..5 {
+        let mut out: Vec<(f64, Vec<Goal>)> = vec![];
+        for depth in 0..depths {
             let mut c: Vec<Vec<Goal>> = vec![];
             for pre in &beam {
                 let mut gs = vec![Goal::Army, Goal::Road, Goal::Dev];
@@ -210,21 +238,27 @@ impl<'a> Table<'a> {
                 for x in pre { if let Goal::Settle(n) = x { gs.push(Goal::City(*n)); } }
                 for x in gs { if x == Goal::Dev || !pre.contains(&x) { let mut p = pre.clone(); p.push(x); if !c.contains(&p) { c.push(p); } } }
             }
-            for (n, keep) in [(192u64, 16usize), (1024, 6), (4096, 3)] {
-                let mut s: Vec<(f64, Vec<Goal>)> = c.par_iter().map(|p| (score(p, (depth as u64) << 24, n), p.clone())).collect();
-                s.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-                s.truncate(keep);
-                c = s.iter().map(|x| x.1.clone()).collect();
-                if n == 4096 { out.extend(s); }
-                if t0.elapsed().as_secs_f64() > 2.0 * secs { break; }
+            // successive halving within this depth's share of the games
+            for (k, keep) in [16usize, 6, 3].into_iter().enumerate() {
+                let n = ((each / 3.0 / c.len().max(1) as f64) as u64).clamp(48, 8192);
+                let mut v: Vec<(f64, Vec<Goal>)> = c.par_iter().map(|p| (mean(&score(p, (1 << 33) + ((depth as u64) << 24) + ((k as u64) << 20), n)), p.clone())).collect();
+                v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                v.truncate(keep);
+                c = v.iter().map(|x| x.1.clone()).collect();
+                if k == 2 { out.extend(v); }
             }
             beam = c;
-            if t0.elapsed().as_secs_f64() > secs * (depth + 1) as f64 / (depth + 2) as f64 { break; }
         }
         out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         let mut r: Vec<Vec<Goal>> = vec![];
         for (_, p) in out { if r.len() < 3 && !r.iter().any(|q| q.iter().zip(&p).all(|(a, b)| a == b)) { r.push(p); } }
-        r.push(vec![]);
+        // the search always finds something that looked good: check against free play on new dice
+        let n = ((0.25 * budget / 4.0) as u64).clamp(256, 40_000);
+        let free = score(&vec![], 1 << 36, n);
+        let mut v: Vec<(f64, bool, Vec<Goal>)> = r.into_iter().map(|p| { let (d, se) = gap(&score(&p, 1 << 36, n), &free); (d, d > 2.0 * se, p) }).collect();
+        v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let mut r: Vec<Vec<Goal>> = v.iter().filter(|x| x.0 > 0.0).map(|x| x.2.clone()).collect();
+        if v.first().is_some_and(|x| x.1) { r.push(vec![]); } else { r.insert(0, vec![]); }
         r
     }
 }
@@ -322,7 +356,7 @@ pub fn words(g: &Game, mv: &Move, extra: u8) -> String {
     match *mv {
         Move::Roll => "Roll the dice".into(),
         Move::End => "End your turn".into(),
-        Move::Settle(n) => format!("{} a settlement on the corner [{}] ({}){}", if extra == NONE { "Build" } else { "Place" }, b.node_name(t, n as usize), corner_code(t, n as usize), if extra == NONE { String::new() } else { format!(", with its road {} ({})", side_words(g, extra as usize), side_code(t, extra as usize)) }),
+        Move::Settle(n) => format!("{} a settlement on the corner [{}] ({}){}", if matches!(g.stage, Stage::Draft(..)) { "Place" } else { "Build" }, b.node_name(t, n as usize), corner_code(t, n as usize), if extra == NONE { String::new() } else { format!(", with its road {} ({})", side_words(g, extra as usize), side_code(t, extra as usize)) }),
         Move::City(n) => format!("Upgrade the settlement on [{}] to a city ({})", b.node_name(t, n as usize), corner_code(t, n as usize)),
         Move::Road(e) => format!("Build a road {} ({})", side_words(g, e as usize), side_code(t, e as usize)),
         Move::Buy => "Buy a development card".into(),
@@ -406,8 +440,11 @@ pub fn best<'a>(g: &Game<'a>, plans: &[Vec<Goal>], secs: f64) -> Vec<Choice> {
     }
     let m = moves(&mut g);
     if m.is_empty() { return vec![]; }
+    if m.len() == 1 { return vec![Choice { mv: m[0], extra: NONE, plan: 0, win: t.chance, gap: 0.0, se: 0.0 }]; }
+    // with little time, only try moves under the plan we trust
+    let np = if (m.len() * plans.len() * 128) as f64 > secs * t.speed { 1 } else { plans.len() };
     let mut c = vec![];
-    for x in m { for k in 0..plans.len() { c.push((x, NONE, k)); } }
+    for x in m { for k in 0..np { c.push((x, NONE, k)); } }
     let r = t.race(&c, plans, secs * 0.7, 0);
     t.settle(r, t.habit(&plans[0]), plans, secs * 0.3)
 }
@@ -455,9 +492,13 @@ pub fn advise(g: &Game, secs: f64, ahead: bool) -> String {
         }
     }
     o += &format!("\nchance of winning: {}\n", percent(b.win));
-    if opts.len() > 1 {
-        o += "alternatives (difference in winning chance; anything within its ± is too close to call)\n";
-        for x in opts.iter().skip(1).take(4) { o += &format!("  {:+.1} ±{:.1}  {}\n", -100.0 * x.gap, 200.0 * x.se, words(g, &x.mv, x.extra)); }
+    let others = if opts.len() > 1 { t.compare(&opts, &plans, secs * 0.12) } else { vec![] };
+    if !others.is_empty() {
+        o += if t.near > 0.05 { "other moves, compared with this one (points of winning chance; you are far behind, so coming close counts too)\n" } else { "other moves, compared with this one (points of winning chance)\n" };
+        for x in &others {
+            let (d, e) = (-100.0 * x.gap, 200.0 * x.se);
+            o += &format!("  {}  {}\n", if d > e { format!("possibly {d:.1} better (±{e:.1})") } else if d.abs() <= e { format!("about equal (within {:.1})", e.max(0.1)) } else { format!("{:.1} worse (±{:.1})", -d, e) }, words(g, &x.mv, x.extra));
+        }
     }
     let plan = &plans[b.plan];
     if !plan.is_empty() { o += &format!("plan behind it: {}\n", crate::plan_name(g.sim.t, &g.st.b, plan)); }
@@ -493,7 +534,7 @@ fn watch(g: &Game, secs: f64) -> String {
     let r = judge(g, None, secs);
     let good: Vec<&(Cards, Cards, f64, f64)> = r.iter().filter(|x| x.2 > 2.0 * x.3).take(6).collect();
     let mut o = format!("\nWait: it is {}'s turn. Log what they do.\n", g.name(g.cur));
-    if good.is_empty() { o += &format!("Refuse any one-for-one trade with {}.\n", g.name(g.cur)); }
+    if good.is_empty() { o += &format!("No one-for-one trade with {} is clearly good for you. If they offer one, check it with `answer`.\n", g.name(g.cur)); }
     else { o += &format!("If {} offers a trade, accept these (gain in winning chance), refuse other one-for-one swaps:\n", g.name(g.cur)); for x in good { o += &format!("  +{:.1}  give {} for {}\n", 100.0 * x.2, list(x.0), list(x.1)); } }
     o
 }

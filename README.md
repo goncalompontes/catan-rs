@@ -7,13 +7,32 @@ thousands of times, tries many plans, and reports which ones win most often agai
 
 About 90,000 full games per second on a 2-core 2.1 GHz Xeon (roughly 20 µs per game per core).
 
-## Use
+## Playing a real game
+
+Keep a game file, log what happens, and ask for the next move:
+
+    target/release/catan do games/tonight.txt "red roll 8" "build road 6:S" "end"
+    target/release/catan advise games/tonight.txt
+
+    DO THIS
+      1. Offer the table 1 brick for 1 wood
+    if nobody accepts
+      End your turn
+
+It compares every legal move, including trades, discards and the robber, using only what you have told it. Positions can
+be read from a photo with `tools/photo.py`, which also draws the recommended place on the photo.
+
+[docs/playing.md](docs/playing.md) explains all of it, and [skill/SKILL.md](skill/SKILL.md) is a ready-made instruction
+file for an AI agent that plays for you from photos.
+
+## Analysing a position
 
     cargo build --release
     target/release/catan analyze boards/mesa.txt --quick          # about 10 s on 2 cores
     target/release/catan analyze boards/mesa.txt --json out.json  # full report, about 1.5 min
     target/release/catan bench boards/mesa.txt
     target/release/catan selftest
+    target/release/catan rehearse --games 200 --players 3         # full games through the event log, checked against the truth
     target/release/catan people                                   # how the personalities compare
     target/release/catan tune --iters 30                          # re-tune the bots by self-play
 

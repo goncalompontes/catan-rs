@@ -20,7 +20,7 @@ pub fn rehearse(t: &Topo, games: usize, np: usize, think: f64, seed0: u64) -> Ta
         st.hero = seed as usize % np;
         let (w, log, rounds, asked) = one(t, &st, seed, think, &mut y);
         y.wins += (w == st.hero) as usize;
-        if think > 0.0 { eprintln!("game {seed}: {} after {rounds} rounds, {asked} questions; {} of {} won", if w == st.hero { "won" } else { "lost" }, y.wins, k + 1); }
+        if think > 0.0 { eprintln!("game {seed} {} after {rounds} rounds, {asked} questions; {} of {} won", if w == st.hero { "won" } else { "lost" }, y.wins, k + 1); }
         y.events += log.len();
         y.rounds += rounds;
         y.asked += asked;
@@ -46,6 +46,7 @@ fn one(t: &Topo, st: &Setup, seed: u64, think: f64, y: &mut Tally) -> (usize, Ve
     macro_rules! tell { ($e:expr) => {{ let e: String = $e; g.apply(&e).unwrap_or_else(|x| panic!("game {seed}, event {} '{e}': {x}", log.len() + 1)); log.push(e); }} }
     let ask = |g: &Game, asked: &mut usize| -> Option<Choice> {
         if think <= 0.0 { return None; }
+        if !matches!(g.stage, Stage::Draft(..)) { let m = moves(&mut g.clone()); if m.len() == 1 { return Some(Choice { mv: m[0], extra: NONE, plan: 0, win: 0.0, gap: 0.0, se: 0.0 }); } }
         *asked += 1;
         let tb = Table::new(g);
         let plans = tb.plans(g, think * 0.35);

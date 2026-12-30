@@ -1,14 +1,20 @@
-mod board; mod game; mod rng; mod odds; mod simd;
-use board::*; use game::*; use rng::Rng; use simd::Cards;
+mod board; mod game; mod rng; mod mind; mod odds; mod simd;
+use board::*; use game::*; use mind::*; use rng::Rng; use simd::Cards;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::time::Instant;
 
 #[derive(Clone)]
-struct Setup { b: Board, s: State, rules: Rules, names: Vec<String>, hero: usize, first: usize, rolled: bool, unknown: [u8; 4], empty: bool }
+struct Setup { b: Board, s: State, rules: Rules, names: Vec<String>, hero: usize, first: usize, rolled: bool, unknown: [u8; 4], unknown_dev: [u8; 4], empty: bool }
 
+/// Who sits across the table.
+#[derive(Clone, Copy, PartialEq)]
+enum Crowd { /// attentive players without quirks, using `Cfg::style`
+    Sharp, /// different people every game
+    Mixed, /// people of one kind
+    Only(usize) }
 #[derive(Clone)]
-struct Cfg { plan: Vec<Goal>, style: [Style; 4], rules: Rules, force: Vec<u8> }
+struct Cfg { plan: Vec<Goal>, style: [Style; 4], rules: Rules, force: Vec<u8>, crowd: Crowd }
 
 const TR: usize = 26;
 #[derive(Clone)]
@@ -83,6 +89,13 @@ fn play(st: &Setup, c: &Cfg, base: &Sim, rates: &[[f32; 5]; 4], dealt: Option<&S
     let mut r = Rng::new(g, 3);
     if let Some(s) = dealt { m.s.hand = s.hand; m.s.bank = s.bank; } else { deal_unknown(st, &mut m.s, rates, &mut r); }
     let np = m.s.np as usize;
+    // unplayed development cards the opponents already hold
+    for q in 0..np { for _ in 0..st.unknown_dev[q] { if m.s.deck_n > 0 { let k = r.below(m.s.deck_n as u32) as usize; m.s.deck_n -= 1; m.s.deck.swap(k, m.s.deck_n as usize); let c = m.s.deck[m.s.deck_n as usize] as usize; m.s.dev[q].add(c, 1); } } }
+    if c.crowd != Crowd::Sharp {
+        let mut z = Rng::new(g, 6);
+        for q in 0..np { let x = z.below(POOL as u32) as usize; if q != st.hero { m.sit(q, &people()[match c.crowd { Crowd::Only(k) => 64 * k + x % 64, _ => x }]); } }
+    }
+    m.first_look(|o, q| o == st.hero && st.unknown[q] == 0);
     let mut p = st.first;
     if st.empty { p = r.below(np as u32) as usize; m.draft(p, &c.force); }
     let mut w = -1i32;
@@ -94,6 +107,7 @@ fn play(st: &Setup, c: &Cfg, base: &Sim, rates: &[[f32; 5]; 4], dealt: Option<&S
         m.round = round;
         if detail && (round as usize) < TR { for q in 0..np { a.traj[round as usize][q] += m.vp(q) as u64; } }
         loop {
+            if check { m.blind(p, &mut r); }
             let win = m.turn(p, rolled);
             rolled = false;
             if check { m.check(); }
@@ -140,7 +154,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     let mut rules = Rules { distance: true, accept: 0.5, vp_to_win: 10 };
     let (mut hero, mut first, mut rolled) = (String::new(), String::new(), false);
     let (mut se, mut ci, mut ro): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) = (vec![], vec![], vec![]);
-    let mut hand = [[0u8; 5]; 4]; let mut unknown = [0u8; 4]; let mut knights = [0u8; 4]; let mut dev = [[0u8; 5]; 4];
+    let mut hand = [[0u8; 5]; 4]; let mut unknown = [0u8; 4]; let mut knights = [0u8; 4]; let mut dev = [[0u8; 5]; 4]; let mut unknown_dev = [0u8; 4];
     let mut robber = NONE; let mut road_own = NONE;
     for line in txt.lines() {
         let line = line.split('#').next().unwrap().trim(); if line.is_empty() { continue; }
@@ -157,7 +171,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
             "road" => { let p = who(&names); for x in &w[2..] { ro.push((p, side(t, x))); } }
             "hand" => { let p = who(&names); if let Some(k) = w[2].strip_prefix('?') { unknown[p] = k.parse().unwrap(); } else { for c in w[2..].chunks(2) { hand[p][RES.iter().position(|r| *r == c[0]).unwrap()] = c[1].parse().unwrap(); } } }
             "knights" => knights[who(&names)] = w[2].parse().unwrap(),
-            "dev" => { let p = who(&names); for c in w[2..].chunks(2) { dev[p][["knight", "vp", "roads", "plenty", "monopoly"].iter().position(|r| *r == c[0]).unwrap()] = c[1].parse().unwrap(); } }
+            "dev" => { let p = who(&names); if let Some(k) = w[2].strip_prefix('?') { unknown_dev[p] = k.parse().unwrap(); } else { for c in w[2..].chunks(2) { dev[p][["knight", "vp", "roads", "plenty", "monopoly"].iter().position(|r| *r == c[0]).unwrap()] = c[1].parse().unwrap(); } } }
             "longest" => road_own = who(&names) as u8,
             "robber" => robber = w[1].parse().unwrap(),
             "distance" => rules.distance = w[1] == "on",
@@ -182,7 +196,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     if road_own != NONE { m.s.road_own = road_own; }
     let s = m.s;
     let id = |x: &str| names.iter().position(|n| n == x).unwrap_or(0);
-    Setup { empty: se.is_empty() && ci.is_empty(), hero: id(&hero), first: id(&first), rolled, unknown, s, rules, b, names }
+    Setup { empty: se.is_empty() && ci.is_empty(), hero: id(&hero), first: id(&first), rolled, unknown, unknown_dev, s, rules, b, names }
 }
 
 fn random_board(t: &Topo, r: &mut Rng) -> Board {
@@ -204,7 +218,7 @@ fn random_setup(t: &Topo, seed: u64, np: usize) -> Setup {
     let mut s = blank(t, np);
     for c in 0..5 { for _ in 0..DEV_FULL[c] { s.deck[s.deck_n as usize] = c as u8; s.deck_n += 1; } }
     s.robber = b.res.iter().position(|x| *x == 5).unwrap() as u8;
-    Setup { b, s, rules: Rules { distance: true, accept: 0.5, vp_to_win: 10 }, names: (0..np).map(|p| format!("p{p}")).collect(), hero: 0, first: 0, rolled: false, unknown: [0; 4], empty: true }
+    Setup { b, s, rules: Rules { distance: true, accept: 0.5, vp_to_win: 10 }, names: (0..np).map(|p| format!("p{p}")).collect(), hero: 0, first: 0, rolled: false, unknown: [0; 4], unknown_dev: [0; 4], empty: true }
 }
 
 // ---------------------------------------------------------------- strategy search
@@ -276,7 +290,7 @@ fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
 fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     let t0 = Instant::now();
     let np = st.s.np as usize; let h = st.hero; let b = &st.b;
-    let base = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+    let base = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed };
     let mut o = String::new(); let mut j = String::from("{");
     let mut games = 0u64;
     macro_rules! out { ($($x:tt)*) => { { let _ = writeln!(o, $($x)*); } } }
@@ -426,10 +440,9 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     for ac in [0.0, 0.25, 0.8] { let mut s2 = st.clone(); s2.rules.accept = ac; wi(&format!("trade acceptance {ac}"), &s2, &id, &mut o, &mut games); }
     { let mut s2 = st.clone(); s2.rules.distance = !s2.rules.distance; s2.s.blocked = s2.s.occ | !t.valid; if s2.rules.distance { for n in 0..NN { if s2.s.occ >> n & 1 == 1 { s2.s.blocked |= t.nbr[n]; } } } wi(if s2.rules.distance { "distance rule on" } else { "adjacent settlements allowed (same plan)" }, &s2, &id, &mut o, &mut games); }
     { let mut s2 = st.clone(); if s2.s.knights[h] > 0 { s2.s.knights[h] -= 1; s2.s.dev[h].add(0, 1); wi("your knight is still in hand", &s2, &id, &mut o, &mut games); } }
-    if np == 3 { let mut s2 = st.clone(); let (a, c) = ((h + 1) % 3, (h + 2) % 3); macro_rules! sw { ($($f:ident),*) => { $( s2.s.$f.swap(a, c); )* } } sw!(sett, city, roads, hand, dev, knights, road_len, want); s2.unknown.swap(a, c); if s2.s.road_own == a as u8 { s2.s.road_own = c as u8 } else if s2.s.road_own == c as u8 { s2.s.road_own = a as u8 } if s2.s.army_own == a as u8 { s2.s.army_own = c as u8 } else if s2.s.army_own == c as u8 { s2.s.army_own = a as u8 } wi("opponents play in the other order", &s2, &id, &mut o, &mut games); }
-    for (n, f) in [("opponents who love roads", 0), ("opponents who love dev cards", 1), ("opponents who rush cities", 2), ("careless opponents", 3)] {
-        wi(n, st, &|c: &mut Cfg| for p in 0..4 { if p != h { let s = &mut c.style[p]; match f { 0 => s.road *= 3.0, 1 => { s.dev *= 3.0; s.army *= 2.0 } 2 => s.city *= 2.5, _ => { s.prod *= 0.1; s.t0 = 8.0; } } } }, &mut o, &mut games);
-    }
+    if np == 3 { let mut s2 = st.clone(); let (a, c) = ((h + 1) % 3, (h + 2) % 3); macro_rules! sw { ($($f:ident),*) => { $( s2.s.$f.swap(a, c); )* } } sw!(sett, city, roads, hand, dev, knights, road_len, want); s2.unknown.swap(a, c); s2.unknown_dev.swap(a, c); if s2.s.road_own == a as u8 { s2.s.road_own = c as u8 } else if s2.s.road_own == c as u8 { s2.s.road_own = a as u8 } if s2.s.army_own == a as u8 { s2.s.army_own = c as u8 } else if s2.s.army_own == c as u8 { s2.s.army_own = a as u8 } wi("opponents play in the other order", &s2, &id, &mut o, &mut games); }
+    wi("attentive opponents without quirks", st, &|c: &mut Cfg| c.crowd = Crowd::Sharp, &mut o, &mut games);
+    for (k, n) in KINDS.iter().enumerate() { wi(&format!("only {n}"), st, &|c: &mut Cfg| c.crowd = Crowd::Only(k), &mut o, &mut games); }
     let el = t0.elapsed().as_secs_f64();
     let _ = write!(j, "],\"seconds\":{el:.1}}}");
     print!("{o}");
@@ -454,7 +467,7 @@ fn run_steal(t: &Topo, st: &Setup, c: &Cfg, n: u64, seed: u64, q: usize) -> Acc 
 
 fn opening(t: &Topo, st: &Setup, scale: f64) {
     println!("== EMPTY BOARD: first settlement ranking (random seat) ==");
-    let base = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+    let base = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed };
     let mut c: Vec<u8> = (0..NN as u8).collect(); c.sort_by_key(|n| -(st.b.node_pips[*n as usize] as i32)); c.truncate(20);
     let mut r: Vec<(u8, f64, f64)> = c.iter().map(|n| { let a = run(t, st, &Cfg { force: vec![*n], ..base.clone() }, sc(40_000, scale), 5, false); (*n, a.p(st.hero), a.se(st.hero)) }).collect();
     r.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -464,7 +477,7 @@ fn opening(t: &Topo, st: &Setup, scale: f64) {
 fn tune(t: &Topo, iters: usize) {
     let sets: Vec<Setup> = (0..4000u64).map(|i| random_setup(t, i, 3 + (i % 2) as usize)).collect();
     let eval = |x: Style, r: Style, seed: u64| -> f64 { // excess win share of one x-player against r-players
-        let v: f64 = (0..sets.len()).into_par_iter().map(|i| { let mut st = sets[i].clone(); let np = st.s.np as usize; let mut s = 0.0; for k in 0..4u64 { let hero = ((i as u64 + k) % np as u64) as usize; st.hero = hero; let mut sty = [r; 4]; sty[hero] = x; let c = Cfg { plan: vec![], style: sty, rules: st.rules, force: vec![] }; let mut a = Acc::new(); let base = Sim::new(t, &st.b, c.rules, c.style, st.s, 0, hero, &[]); let w = play(&st, &c, &base, &[[0.0; 5]; 4], None, seed + i as u64 * 8 + k, false, &mut a, false); s += (w == hero as i32) as u8 as f64 * np as f64; } s }).sum();
+        let v: f64 = (0..sets.len()).into_par_iter().map(|i| { let mut st = sets[i].clone(); let np = st.s.np as usize; let mut s = 0.0; for k in 0..4u64 { let hero = ((i as u64 + k) % np as u64) as usize; st.hero = hero; let mut sty = [r; 4]; sty[hero] = x; let c = Cfg { plan: vec![], style: sty, rules: st.rules, force: vec![], crowd: Crowd::Sharp }; let mut a = Acc::new(); let base = Sim::new(t, &st.b, c.rules, c.style, st.s, 0, hero, &[]); let w = play(&st, &c, &base, &[[0.0; 5]; 4], None, seed + i as u64 * 8 + k, false, &mut a, false); s += (w == hero as i32) as u8 as f64 * np as f64; } s }).sum();
         v / (sets.len() as f64 * 4.0)
     };
     let mut cur = Style::DEFAULT; let mut r = Rng::new(77, 0); let mut sig = 0.35f32;
@@ -489,7 +502,7 @@ fn main() {
         Some("analyze") => { let st = parse(&t, &std::fs::read_to_string(&a[2]).expect("board file")); analyze(&t, &st, if a.iter().any(|x| x == "--quick") { 0.2 } else { opt("--scale").map_or(1.0, |x| x.parse().unwrap()) }, opt("--json").as_deref()); }
         Some("selftest") => {
             let n: u64 = opt("--games").map_or(20000, |x| x.parse().unwrap()); let tm = Instant::now();
-            let a = (0..n).into_par_iter().fold(Acc::new, |mut a, i| { let mut st = random_setup(&t, i, 2 + (i % 3) as usize); st.rules.distance = i % 5 != 0; st.hero = 9; let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] }; let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, 9, &[]); play(&st, &c, &base, &[[0.0; 5]; 4], None, i, true, &mut a, true); a }).reduce(Acc::new, Acc::add);
+            let a = (0..n).into_par_iter().fold(Acc::new, |mut a, i| { let mut st = random_setup(&t, i, 2 + (i % 3) as usize); st.rules.distance = i % 5 != 0; st.hero = 9; let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed }; let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, 9, &[]); play(&st, &c, &base, &[[0.0; 5]; 4], None, i, true, &mut a, true); a }).reduce(Acc::new, Acc::add);
             let mut r = Rng::new(1, 1); let mut d = [0u64; 13]; for _ in 0..36_000_000 { d[r.dice()] += 1; }
             for k in 2..13 { let e = (6 - (7i32 - k as i32).abs()) as f64 * 1e6; assert!((d[k] as f64 - e).abs() < 6.0 * e.sqrt(), "dice {k}"); }
             let hash = a.win.iter().chain(&a.len).chain(&a.vp).chain(a.gained.iter().flatten()).chain(a.src.iter().flatten()).chain([&a.trades]).fold(0xcbf29ce484222325u64, |h, x| (h ^ x).wrapping_mul(0x100000001b3));
@@ -498,7 +511,7 @@ fn main() {
         Some("bench") => {
             // Best of several passes, one thread and all threads, plus a fingerprint of every game's outcome.
             let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
-            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed };
             let n: u64 = opt("--games").map_or(100_000, |x| x.parse().unwrap());
             let reps = opt("--reps").map_or(5, |x| x.parse().unwrap());
             for th in [1, std::thread::available_parallelism().map_or(1, |x| x.get())] {
@@ -516,7 +529,7 @@ fn main() {
         Some("tick") => {
             // Tiny benchmark for A/B runs: many short single-thread passes, print the fastest (ns per game) and a fingerprint.
             let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
-            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed };
             let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, st.hero, &c.plan);
             let rates = [base.rate(0), base.rate(1), base.rate(2), base.rate(3)];
             let (mut best, mut hash) = (f64::MAX, 0);
@@ -530,6 +543,24 @@ fn main() {
             }
             println!("{:.1} {hash:016x}", best * 1e9);
         }
+        Some("people") => {
+            // How the personalities do against each other on random boards with random seats.
+            let n: u64 = opt("--games").map_or(100_000, |x| x.parse().unwrap());
+            let np = opt("--players").map_or(4, |x| x.parse().unwrap());
+            let r = (0..n).into_par_iter().fold(|| ([[0u64; 2]; KINDS.len()], [0u64; 3], vec![0u64; 80]), |(mut k, mut s, mut l), g| {
+                let mut st = random_setup(&t, g, np); st.hero = 9;
+                let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed };
+                let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, 9, &[]);
+                let mut a = Acc::new();
+                let w = play(&st, &c, &base, &[[0.0; 5]; 4], None, g, true, &mut a, false);
+                let mut z = Rng::new(g, 6);
+                for q in 0..np { let x = z.below(POOL as u32) as usize / 64; k[x][0] += 1; k[x][1] += (w == q as i32) as u64; }
+                s[0] += a.trades; s[1] += a.none; for i in 0..80 { l[i] += a.len[i]; }
+                (k, s, l)
+            }).reduce(|| ([[0u64; 2]; KINDS.len()], [0u64; 3], vec![0u64; 80]), |mut a, b| { for i in 0..KINDS.len() { for j in 0..2 { a.0[i][j] += b.0[i][j]; } } for i in 0..3 { a.1[i] += b.1[i]; } for i in 0..80 { a.2[i] += b.2[i]; } a });
+            println!("{n} games, {np} players: {:.1} player trades per game, median length {} rounds, {} unfinished", r.1[0] as f64 / n as f64, { let mut c = 0; r.2.iter().position(|x| { c += x; c * 2 >= n }).unwrap() + 1 }, r.1[1]);
+            for (i, k) in KINDS.iter().enumerate() { println!("{:18} win {:4.1}% of their games (fair share {:.0}%)", k, 100.0 * r.0[i][1] as f64 / r.0[i][0] as f64, 100.0 / np as f64); }
+        }
         Some("copy") => {
             // What does starting a game from the shared template cost?
             let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
@@ -539,6 +570,6 @@ fn main() {
             println!("Sim {} bytes, State {} bytes, copy + seed {:.0} ns ({x:x})", std::mem::size_of::<Sim>(), std::mem::size_of::<State>(), tm.elapsed().as_secs_f64() * 1e9 / 5e6);
         }
         Some("tune") => tune(&t, opt("--iters").map_or(20, |x| x.parse().unwrap())),
-        _ => eprintln!("catan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | tune [--iters N]"),
+        _ => eprintln!("catan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | people [--players N] | tune [--iters N]"),
     }
 }

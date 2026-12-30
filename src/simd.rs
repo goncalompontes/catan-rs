@@ -30,6 +30,8 @@ impl Cards {
         let m = ((d & H) >> 7) * 0xFF;
         Cards(d & !H & m)
     }
+    #[inline(always)]
+    pub fn floats(self) -> F8 { let b = self.0.to_le_bytes(); let mut f = F8::ZERO; for i in 0..8 { f.0[i] = b[i] as f32; } f }
     pub fn arr(self) -> [u8; 5] { let b = self.0.to_le_bytes(); [b[0], b[1], b[2], b[3], b[4]] }
 }
 

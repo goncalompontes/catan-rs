@@ -5,15 +5,16 @@ A fast simulator for the board game Catan that searches for a good strategy from
 Describe the board, the pieces and your hand in a small text file. It plays the position out hundreds of
 thousands of times, tries many plans, and reports which ones win most often against its bots.
 
-About 140,000 full games per second on a 2-core 2.1 GHz Xeon (roughly 13 µs per game per core).
+About 90,000 full games per second on a 2-core 2.1 GHz Xeon (roughly 20 µs per game per core).
 
 ## Use
 
     cargo build --release
     target/release/catan analyze boards/mesa.txt --quick          # about 10 s on 2 cores
-    target/release/catan analyze boards/mesa.txt --json out.json  # full report, about 1 min
+    target/release/catan analyze boards/mesa.txt --json out.json  # full report, about 1.5 min
     target/release/catan bench boards/mesa.txt
     target/release/catan selftest
+    target/release/catan people                                   # how the personalities compare
     target/release/catan tune --iters 30                          # re-tune the bots by self-play
 
 The build targets the CPU it runs on. AVX2 is used where available, with plain Rust everywhere else.
@@ -27,14 +28,14 @@ The build targets the CPU it runs on. AVX2 is used where available, with plain R
 - Where to move the robber and whom to steal from
 - What one more card of each kind is worth, and which 1:1 trades help
 - Exact odds of affording each build, by dynamic programming
-- What-ifs: other trade habits, opponent styles and rules
+- What-ifs: other trade habits, kinds of opponent and rules
 
 For example, from `boards/mesa.txt`:
 
     == PLANS, re-tested on up to 149952 fresh games each ==
-     1.16% ±0.05  settle [ore 10 / sheep 8 / brick port] > city [brick 4 / wheat 3 / wood 11] > largest army > ...
-     0.81% ±0.05  (free play (bot decides))
-     0.05% ±0.05  (longest road first)
+     1.40% ±0.06  settle [ore 10 / sheep 8 / brick port] > city [brick 4 / wheat 3 / wood 11] > largest army > ...
+     1.01% ±0.10  (free play (bot decides))
+     0.16% ±0.08  (longest road first)
 
 (Blue is far behind in that position.)
 
@@ -55,6 +56,7 @@ Hexes are numbered 0-18 column by column (3, 4, 5, 4, 3), left to right, top to 
 | `hand red ?3` | three unknown cards |
 | `knights blue 1` | knights already played |
 | `dev blue knight 1` | development cards in hand |
+| `dev red ?2` | two unplayed development cards, unknown kind |
 | `robber 10` | hex with the robber |
 | `distance off` | allow adjacent settlements |
 
@@ -62,8 +64,24 @@ Hexes are numbered 0-18 column by column (3, 4, 5, 4, 3), left to right, top to 
 
 - Win rates are against these bots, not people. Trust the ranking more than the percentages.
 - The result is the best plan found, not a proof of optimal play.
-- Player trades are 1:1 with a fixed acceptance rate.
-- The bots see other hands only when playing Monopoly and when checking what a trade partner holds or needs.
+- The personalities are judgement calls. They have not been fitted to records of real games.
+- Offers are one card for one, or two for one. Nobody haggles, and nobody trades promises.
+- You are simulated as an attentive player who makes no slips.
+
+## The players
+
+Bots decide only from their own cards, what everyone can see, and what they remember.
+
+- **Card counting.** Each player keeps an estimate of every other hand from public events. After a robbery only the
+  thief and the victim know which card moved. Memory fades toward a guess based on what someone's land produces.
+- **Trading.** An offer goes to the whole table without knowing who can accept. Each player answers from their own
+  hand and plans, and is warier of whoever is ahead.
+- **Being human.** People misjudge spots, resent being robbed and differ in patience. Every game seats different
+  opponents drawn from seven kinds: card counters, casual players, settlers, road builders, dev card buyers, traders
+  and grudge holders. `src/mind.rs` has the numbers, and `catan people` shows how they do against each other.
+
+`selftest` enforces the first rule: before every turn it reshuffles everything the player cannot see (other hands and
+the bank, unplayed development cards, the deck, others' plans) and fails if any decision changes.
 
 ## How it is fast
 

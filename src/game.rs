@@ -4,6 +4,7 @@
 //! u64 each, pieces are bitboards, and anything derived (rates, site values, reach) is cached and
 //! rebuilt only when a change can actually affect it.
 use crate::board::*;
+use crate::mind::*;
 use crate::rng::Rng;
 use crate::simd::*;
 
@@ -143,6 +144,14 @@ pub struct Sim<'a> {
     pub plan_i: usize,
     pub rules: Rules,
     pub style: [Style; 4],
+    pub mind: [Mind; 4],
+    /// what each player believes the others hold
+    pub bel: Beliefs,
+    /// grudge[p][q]: how annoyed p is with q
+    grudge: [[f32; 4]; 4],
+    /// this turn's misjudgement of each kind of option
+    whim: F8,
+    blur: &'static [[f32; 64]; 64],
     pub plan_done: [u8; 12],
     pub round: u8,
     /// also count collected cards (reports and self-test only)
@@ -196,10 +205,24 @@ fn go(t: &Topo, mut own: u128, enemy: u64, mut n: usize) -> u8 {
 impl<'a> Sim<'a> {
     pub fn new(t: &'a Topo, b: &'a Board, rules: Rules, style: [Style; 4], s: State, seed: u64, hero: usize, plan: &'a [Goal]) -> Sim<'a> {
         let mut m = Sim { s, gain: [Gain([0; 4]); 13], d: [D0; 4], t, b, dice: Rng(0), rng: Rng(0), deck: Rng(0), plan, hero, plan_i: 0, rules, style,
+            mind: [SHARP; 4], bel: Beliefs::NONE, grudge: [[0.0; 4]; 4], whim: F8([1.0; 8]), blur: blur(),
             plan_done: [NONE; 12], round: 0, track: false, gained: [[0; 5]; 4], trades: 0 };
         m.seed(seed);
         m.rebuild();
         m
+    }
+    /// Seats a person at place `q`.
+    pub fn sit(&mut self, q: usize, who: &Persona) {
+        self.mind[q] = who.mind;
+        self.style[q] = who.style;
+        let d = &mut self.d[q];
+        d.val_ok = false; d.city_ok = false; d.site_key = NONE;
+    }
+    /// First impressions when joining a game in progress: known hands are known, the rest is a guess from the board.
+    pub fn first_look(&mut self, known: impl Fn(usize, usize) -> bool) {
+        for o in 0..self.s.np as usize { for q in 0..self.s.np as usize {
+            self.bel.0[o][q] = if o == q || known(o, q) { self.s.hand[q].floats() } else { Beliefs::guess(&self.d[q].rate, self.s.hand[q].total()) };
+        } }
     }
     #[inline(always)]
     pub fn seed(&mut self, seed: u64) { self.dice = Rng::new(seed, 1); self.rng = Rng::new(seed, 2); self.deck = Rng::new(seed, 4); }
@@ -281,6 +304,8 @@ impl<'a> Sim<'a> {
             let c = &self.b.cnt_soa[i];
             for n in 0..64 { v[n] += c[n] * w; }
         }
+        let m = &self.mind[p];
+        if m.slip > 0.0 { let k = 0.4 * m.slip; let b = &self.blur[m.eye as usize & 63]; for n in 0..64 { v[n] *= 1.0 + k * b[n]; } }
         d.val = v;
     }
 
@@ -359,7 +384,7 @@ impl<'a> Sim<'a> {
     }
 
     #[inline(always)]
-    fn pay(&mut self, p: usize, c: Cards) { self.s.hand[p].0 -= c.0; self.s.bank.0 += c.0; }
+    fn pay<const N: usize>(&mut self, p: usize, c: Cards) { self.s.hand[p].0 -= c.0; self.s.bank.0 += c.0; self.bel.spend::<N>(p, c); }
 
     pub fn put_road<const N: usize>(&mut self, p: usize, e: usize) {
         let own = self.s.roads[p];
@@ -616,6 +641,7 @@ impl<'a> Sim<'a> {
         if live == 0 { return None; }
         let d = &self.d[p];
         let e = eta8(self.s.hand[p], table, &d.rate, &d.inv, live);
+        for i in 0..8 { num.0[i] *= self.whim.0[i]; }
         Some(match best8(&num, &e, st.t0, live) {
             0 => Target { goal: Goal::City(d.city_n), dist: 0, cost: C_CITY },
             L_DEV => Target { goal: Goal::Dev, dist: 0, cost: C_DEV },
@@ -625,15 +651,31 @@ impl<'a> Sim<'a> {
     }
 
     fn move_robber<const N: usize>(&mut self, p: usize) {
+        let (h, v) = self.pick_robber::<N>(p);
+        self.rob::<N>(p, h, v);
+    }
+    /// Where to put the robber and whom to rob, from public scores, card counts, memory and mood.
+    fn pick_robber<const N: usize>(&mut self, p: usize) -> (usize, u8) {
         let np = N;
+        let mind = self.mind[p];
+        let lack = self.s.want[p].minus(self.s.hand[p]).floats();
         let mut thr = [0f32; 4];
         let mut vic = [0f32; 4];
         for q in 0..np {
-            let v = self.d[q].pts as f32;
-            thr[q] = v * v.sqrt();
+            if q == p { continue; }
+            // unplayed development cards may hide points
+            let v = self.d[q].pts as f32 + 0.3 * self.s.dev[q].total() as f32;
+            let sore = mind.grudge * self.grudge[p][q];
+            thr[q] = v * v.sqrt() * (1.0 + 0.3 * sore);
             let c = self.s.hand[q].total();
-            if c > 0 && q != p { vic[q] = 3.0 + 1.5 * v + c.min(4) as f32; }
+            if c > 0 {
+                let b = &self.bel.0[p][q];
+                let mut hit = 0.0;
+                for i in 0..5 { hit += b.0[i] * lack.0[i].min(1.0); }
+                vic[q] = 3.0 + 1.5 * v + c.min(4) as f32 + 4.0 * hit / c as f32 + 2.0 * sore;
+            }
         }
+        let shaky = 2.0 + 25.0 * mind.slip;
         // all hexes at once: blocked pips weighted by threat, plus the best victim on each hex
         let mut v = [0f32; 24];
         let mut vv = [0f32; 24];
@@ -645,14 +687,14 @@ impl<'a> Sim<'a> {
         let (mut best, mut bh) = (f32::MIN, 0);
         for h in 0..NH {
             if h as u8 == self.s.robber { continue; }
-            let x = v[h] + vv[h] + self.rng.f() * 2.0;
+            let x = v[h] + vv[h] + self.rng.f() * shaky;
             if x > best { best = x; bh = h; }
         }
         let mut bt = 0u8;
         for q in 0..np { if q != p && self.d[q].on.0[bh] > 0.0 { bt |= 1 << q; } }
         let (mut vv, mut vq) = (0.0, NONE);
         for q in 0..np { if bt >> q & 1 == 1 && vic[q] > vv { vv = vic[q]; vq = q as u8; } }
-        self.rob::<N>(p, bh, vq);
+        (bh, vq)
     }
     pub fn rob<const N: usize>(&mut self, p: usize, h: usize, victim: u8) {
         let m = self.t.hex_mask[h] | self.t.hex_mask[self.s.robber as usize];
@@ -663,19 +705,22 @@ impl<'a> Sim<'a> {
             let c = self.s.hand[v].total();
             if c > 0 {
                 let mut k = self.rng.below(c) as u8;
-                for i in 0..5 { let n = self.s.hand[v].get(i); if k < n { self.s.hand[v].sub(i, 1); self.s.hand[p].add(i, 1); break; } k -= n; }
+                for i in 0..5 { let n = self.s.hand[v].get(i); if k < n { self.s.hand[v].sub(i, 1); self.s.hand[p].add(i, 1); self.bel.steal::<N>(p, v, i); break; } k -= n; }
+                self.grudge[v][p] += 1.0;
             }
         }
     }
 
     #[cold]
-    fn discard(&mut self, p: usize) {
+    fn discard<const N: usize>(&mut self, p: usize) {
+        let before = self.s.hand[p];
         let mut k = self.s.hand[p].total() / 2;
         while k > 0 {
             let (mut b, mut bi) = (i32::MIN, 0);
             for i in 0..5 { let n = self.s.hand[p].get(i); if n > 0 { let v = (n as i32 - self.s.want[p].get(i) as i32) * 4 + self.rng.below(3) as i32; if v > b { b = v; bi = i; } } }
             self.s.hand[p].sub(bi, 1); self.s.bank.add(bi, 1); k -= 1;
         }
+        self.bel.spend::<N>(p, Cards(before.0 - self.s.hand[p].0));
     }
 
     pub fn produce<const N: usize>(&mut self, r: usize) {
@@ -696,6 +741,7 @@ impl<'a> Sim<'a> {
         }
         for p in 0..4 { self.s.hand[p].0 += g.0[p]; }
         self.s.bank.0 -= g.0[0] + g.0[1] + g.0[2] + g.0[3];
+        for p in 0..np { if g.0[p] != 0 { self.bel.gain::<N>(p, Cards(g.0[p])); } }
         if self.track { for p in 0..np { for k in 0..5 { self.gained[p][k] += Cards(g.0[p]).get(k) as u16; } } }
     }
 
@@ -714,57 +760,68 @@ impl<'a> Sim<'a> {
         self.move_robber::<N>(p);
     }
 
-    /// Swap surplus cards with another player when it suits both.
-    fn player_trade<const N: usize>(&mut self, p: usize, cost: Cards) -> bool {
-        let myvp = self.vis(p);
-        if myvp + 2 > self.rules.vp_to_win { return false; }
+    /// The offer `p` would announce to the table: (card wanted, card given, how many given).
+    /// `again` = the first offer was turned down. Uses p's own cards, public incomes and p's memory.
+    fn pick_offer<const N: usize>(&self, p: usize, cost: Cards, again: bool) -> Option<(usize, usize, u8)> {
+        if self.vis(p) + 2 > self.rules.vp_to_win { return None; } // nobody deals with someone about to win
         let hand = self.s.hand[p];
-        let spare = hand.minus(cost);
-        let miss = cost.minus(hand);
-        // nothing to offer: only the dice of chance move on
-        if spare.0 == 0 { let mut k = miss.0; while k != 0 { k &= !(0xFF << (k.trailing_zeros() / 8 * 8)); self.rng.below(N as u32); } return false; }
-        // what each partner would want in return: what they lack, else what we have most of
-        let mut open = [false; 4];
-        let mut offer = [0u32; 4];
+        let (spare, miss) = (hand.minus(cost), cost.minus(hand));
+        if spare.0 == 0 || miss.0 == 0 { return None; }
+        let mut held = [0f32; 8];
+        let mut wish = [0f32; 8];
         for q in 0..N {
-            open[q] = q != p && self.vis(q) + 2 <= self.rules.vp_to_win;
-            let lack = self.s.want[q].minus(self.s.hand[q]);
-            let mut k = 0u32;
-            for i in 0..5 {
-                let sp = spare.get(i) as u32;
-                let v = (sp + if lack.get(i) > 0 { 10 } else { 0 }) << 3 | (7 - i as u32);
-                k = k.max(if sp > 0 { v } else { 0 });
-            }
-            offer[q] = k;
+            if q == p || self.vis(q) + 2 > self.rules.vp_to_win { continue; }
+            let (b, r) = (&self.bel.0[p][q], &self.d[q].rate);
+            for i in 0..8 { held[i] += b.0[i]; wish[i] += (1.0 - 1.5 * r.0[i]).max(0.0) - 0.3 * b.0[i]; }
         }
-        // chance of a yes, by [we ask for their surplus][we offer what they need]
-        const YES: [[f32; 2]; 2] = [[0.0, 0.15], [0.35, 1.0]];
-        let mood = if myvp >= 7 { 0.4 } else { 1.0 };
-        let mut left = miss.0;
-        while left != 0 {
-            let m = left.trailing_zeros() as usize / 8;
-            left &= !(0xFF << (8 * m));
-            let start = self.rng.below(N as u32) as usize;
-            for j in 0..N {
-                let q = if start + j >= N { start + j - N } else { start + j };
-                let have = self.s.hand[q].get(m);
-                if !(open[q] & (have > 0)) { continue; }
-                let extra = have > self.s.want[q].get(m);
-                let useful = offer[q] >> 3 > 10;
-                if self.rng.f() < YES[extra as usize][useful as usize] * mood * self.rules.accept {
-                    let g = 7 - (offer[q] & 7) as usize;
-                    self.s.hand[p].sub(g, 1); self.s.hand[q].add(g, 1);
-                    self.s.hand[q].sub(m, 1); self.s.hand[p].add(m, 1);
-                    self.trades += 1;
-                    return true;
-                }
-            }
+        // ask for what we make least of, if we think anyone has it
+        let (mut m, mut mv) = (9, f32::MAX);
+        for i in 0..5 { let v = self.d[p].rate.0[i]; if miss.get(i) > 0 && held[i] >= 0.35 && v < mv { mv = v; m = i; } }
+        if m == 9 { return None; }
+        // give what we have too much of, preferably something others seem short of
+        let (mut g, mut gv) = (9, f32::MIN);
+        for i in 0..5 { let n = spare.get(i); let v = n as f32 + 1.5 * wish[i]; if n > 0 && (!again || n > 1) && v > gv { gv = v; g = i; } }
+        if g == 9 { return None; }
+        Some((m, g, 1 + again as u8))
+    }
+
+    /// Would `q` take it? Only q's own cards and plans, public scores and q's feelings about `p`.
+    fn says_yes(&self, q: usize, p: usize, m: usize, g: usize, n: u8) -> f32 {
+        let have = self.s.hand[q].get(m);
+        if have == 0 || self.vis(q) + 2 > self.rules.vp_to_win { return 0.0; }
+        let extra = have > self.s.want[q].get(m);
+        let useful = self.s.want[q].get(g) > self.s.hand[q].get(g);
+        let base = match (extra, useful) { (true, true) => 1.0, (true, false) => 0.25 + 0.35 * (n - 1) as f32, (false, true) => 0.15 * n as f32, _ => 0.02 };
+        let mind = &self.mind[q];
+        let (a, b) = (self.vis(p) as f32, self.vis(q) as f32);
+        let danger = 0.5 * (a - 6.0).max(0.0) + if a > b + 1.0 { 0.3 } else { 0.0 };
+        let sore = (0.25 * mind.grudge * self.grudge[q][p]).min(0.7);
+        base * mind.generous * self.rules.accept / (1.0 + mind.wary * danger) * (1.0 - sore)
+    }
+
+    /// Announce an offer; everyone answers; the proposer picks the least dangerous taker.
+    fn player_trade<const N: usize>(&mut self, p: usize, cost: Cards, again: bool) -> bool {
+        let Some((m, g, n)) = self.pick_offer::<N>(p, cost, again) else { return false };
+        let (mut who, mut low) = (NONE, f32::MAX);
+        for q in 0..N {
+            if q == p { continue; }
+            let yes = self.rng.f() < self.says_yes(q, p, m, g, n);
+            let v = self.vis(q) as f32 + 0.5 * self.rng.f();
+            if yes && v < low { low = v; who = q as u8; }
         }
-        false
+        if who == NONE { return false; }
+        let q = who as usize;
+        let (give, get) = (Cards((n as u64) << (8 * g)), Cards(1 << (8 * m)));
+        self.s.hand[p].0 = self.s.hand[p].0 - give.0 + get.0;
+        self.s.hand[q].0 = self.s.hand[q].0 - get.0 + give.0;
+        self.bel.spend::<N>(p, give); self.bel.gain::<N>(p, get);
+        self.bel.spend::<N>(q, get); self.bel.gain::<N>(q, give);
+        self.trades += 1;
+        true
     }
 
     /// Bank and port trades that complete `cost` exactly now. Does nothing if they cannot.
-    fn bank_trade(&mut self, p: usize, cost: Cards, partial: bool) -> bool {
+    fn bank_trade<const N: usize>(&mut self, p: usize, cost: Cards, partial: bool) -> bool {
         let ratio = self.d[p].ratio;
         // nothing to sell: by far the most common case
         if !self.s.hand[p].any_ge(Cards(cost.0 + ratio.0)) { return false; }
@@ -789,7 +846,12 @@ impl<'a> Sim<'a> {
                 h.sub(g, ratio.get(g)); bank.add(g, ratio.get(g)); h.add(m, 1); bank.sub(m, 1); done = true;
             }
         }
-        self.s.hand[p] = h; self.s.bank = bank;
+        if done {
+            let old = self.s.hand[p];
+            self.bel.spend::<N>(p, old.minus(h));
+            self.bel.gain::<N>(p, h.minus(old));
+            self.s.hand[p] = h; self.s.bank = bank;
+        }
         done
     }
 
@@ -797,17 +859,17 @@ impl<'a> Sim<'a> {
     fn act<const N: usize>(&mut self, p: usize, t: &Target) -> bool {
         let h = self.s.hand[p];
         match t.goal {
-            Goal::City(n) => if h.has(C_CITY) { self.pay(p, C_CITY); self.put_city(p, n as usize); return true; },
+            Goal::City(n) => if h.has(C_CITY) { self.pay::<N>(p, C_CITY); self.put_city(p, n as usize); return true; },
             Goal::Settle(n) => {
-                if t.dist == 0 { if h.has(C_SETTLE) { self.pay(p, C_SETTLE); self.put_settle::<N>(p, n as usize); return true; } }
-                else if h.has(C_ROAD) { self.pay(p, C_ROAD); let e = self.first_road(p, n as usize); self.put_road::<N>(p, e as usize); return true; }
+                if t.dist == 0 { if h.has(C_SETTLE) { self.pay::<N>(p, C_SETTLE); self.put_settle::<N>(p, n as usize); return true; } }
+                else if h.has(C_ROAD) { self.pay::<N>(p, C_ROAD); let e = self.first_road(p, n as usize); self.put_road::<N>(p, e as usize); return true; }
             }
             Goal::Road => if h.has(C_ROAD) {
                 let e = self.best_extension(p);
-                if e != NONE { self.pay(p, C_ROAD); self.put_road::<N>(p, e as usize); return true; }
+                if e != NONE { self.pay::<N>(p, C_ROAD); self.put_road::<N>(p, e as usize); return true; }
             },
             Goal::Army | Goal::Dev => if h.has(C_DEV) && self.s.deck_n > 0 {
-                self.pay(p, C_DEV);
+                self.pay::<N>(p, C_DEV);
                 // deal lazily: pick a random remaining card
                 let k = self.deck.below(self.s.deck_n as u32) as usize;
                 self.s.deck_n -= 1;
@@ -844,22 +906,87 @@ impl<'a> Sim<'a> {
         if miss == 0 { return false; }
         if ready.get(YOP) > 0 && miss <= 2 {
             self.s.dev[p].sub(YOP, 1); self.s.dev_used = true;
+            let old = self.s.hand[p];
             let mut k = 2;
             for i in 0..5 { while k > 0 && self.s.hand[p].get(i) < t.cost.get(i) && self.s.bank.get(i) > 0 { self.s.hand[p].add(i, 1); self.s.bank.sub(i, 1); k -= 1; } }
             for i in [4, 3, 0, 1, 2] { if k > 0 && self.s.bank.get(i) > 0 { self.s.hand[p].add(i, 1); self.s.bank.sub(i, 1); k -= 1; } }
+            self.bel.gain::<N>(p, self.s.hand[p].minus(old));
             return true;
         }
         if ready.get(MONO) > 0 {
-            let np = N;
-            let (mut bi, mut bc) = (9, 1);
-            for i in 0..5 { if short.get(i) > 0 { let c: u8 = (0..np).filter(|q| *q != p).map(|q| self.s.hand[q].get(i)).sum(); if c > bc { bc = c; bi = i; } } }
-            if bi < 9 {
+            if let Some(k) = self.pick_monopoly::<N>(p, short) {
                 self.s.dev[p].sub(MONO, 1); self.s.dev_used = true;
-                for q in 0..np { if q != p { let c = self.s.hand[q].get(bi); self.s.hand[q].sub(bi, c); self.s.hand[p].add(bi, c); } }
+                let mut all = 0;
+                for q in 0..N { if q != p {
+                    let c = self.s.hand[q].get(k);
+                    self.s.hand[q].sub(k, c); self.s.hand[p].add(k, c); all += c;
+                    let left = self.s.hand[q].total();
+                    self.bel.emptied::<N>(q, k, left);
+                    if c > 0 { self.grudge[q][p] += 1.0; }
+                } }
+                self.bel.gain::<N>(p, Cards((all as u64) << (8 * k)));
                 return true;
             }
         }
         false
+    }
+
+    /// Which card to name for Monopoly: the missing one we believe is out there most, if it seems worth it.
+    fn pick_monopoly<const N: usize>(&self, p: usize, short: Cards) -> Option<usize> {
+        let (mut k, mut best) = (9, 1.5);
+        for i in 0..5 { if short.get(i) > 0 { let mut c = 0.0; for q in 0..N { if q != p { c += self.bel.0[p][q].0[i]; } } if c > best { best = c; k = i; } } }
+        if k < 9 { Some(k) } else { None }
+    }
+
+    /// Everything `p` would decide right now, for the blindness test.
+    fn decisions<const N: usize>(&self, p: usize) -> [i32; 12] {
+        let mut m = *self;
+        let mut o = [-1; 12];
+        m.new_turn::<N>(p);
+        if let Some(t) = m.choose::<N>(p, 0) {
+            m.s.want[p] = t.cost;
+            (o[0], o[1]) = match t.goal { Goal::Settle(n) => (0, n as i32), Goal::City(n) => (1, n as i32), Goal::Road => (2, 0), Goal::Army => (3, 0), Goal::Dev => (4, 0) };
+            for (k, again) in [(2, false), (5, true)] { if let Some((a, b, c)) = m.pick_offer::<N>(p, t.cost, again) { o[k] = a as i32; o[k + 1] = b as i32; o[k + 2] = c as i32; } }
+            if let Some(k) = m.pick_monopoly::<N>(p, t.cost.minus(m.s.hand[p])) { o[8] = k as i32; }
+        }
+        let (h, v) = m.pick_robber::<N>(p);
+        o[9] = h as i32; o[10] = v as i32;
+        o
+    }
+    /// Shuffles everything `p` cannot see (others' cards, plans and characters, the deck) and checks that p decides the same.
+    pub fn blind(&self, p: usize, r: &mut Rng) {
+        fn go<const N: usize>(a: &Sim, p: usize, r: &mut Rng) {
+            let mut b = *a;
+            let others: Vec<usize> = (0..N).filter(|q| *q != p).collect();
+            let mut cards: Vec<usize> = vec![];
+            let mut devs: Vec<u8> = b.s.deck[..b.s.deck_n as usize].to_vec();
+            // the bank goes into the shuffle too: otherwise the opponents' combined total of a card would never change
+            for i in 0..5 { for _ in 0..b.s.bank.get(i) { cards.push(i); } }
+            for &q in &others { for i in 0..5 { for _ in 0..b.s.hand[q].get(i) { cards.push(i); } for _ in 0..b.s.dev[q].get(i) { devs.push(i as u8); } } }
+            for &q in &others {
+                let (n, d) = (b.s.hand[q].total(), b.s.dev[q].total());
+                b.s.hand[q] = Cards(0); b.s.dev[q] = Cards(0);
+                for _ in 0..n { let k = r.below(cards.len() as u32) as usize; b.s.hand[q].add(cards.swap_remove(k), 1); }
+                for _ in 0..d { let k = r.below(devs.len() as u32) as usize; b.s.dev[q].add(devs.swap_remove(k) as usize, 1); }
+                b.s.want[q] = Cards::new([r.below(3) as u8, 1, 0, r.below(3) as u8, 2]);
+                b.mind[q] = people()[r.below(POOL as u32) as usize].mind;
+                for o in 0..N { b.bel.0[q][o] = F8::ZERO; b.grudge[q][o] = 9.0 * r.f(); }
+            }
+            b.s.bank = Cards(0);
+            for i in cards { b.s.bank.add(i, 1); }
+            b.s.deck[..devs.len()].copy_from_slice(&devs);
+            assert_eq!(a.decisions::<N>(p), b.decisions::<N>(p), "player {p} acted on something they cannot see");
+        }
+        match self.s.np { 2 => go::<2>(self, p, r), 3 => go::<3>(self, p, r), _ => go::<4>(self, p, r) }
+    }
+
+    /// Memory fades, tempers cool, and today's misjudgements are drawn.
+    #[inline(always)]
+    fn new_turn<const N: usize>(&mut self, p: usize) {
+        let m = self.mind[p];
+        for q in 0..N { if q != p { let c = self.s.hand[q].total(); self.bel.fade(p, q, m.forget, &self.d[q].rate, c); self.grudge[p][q] *= 0.8; } }
+        self.whim = F8([1.0; 8]);
+        if m.slip > 0.0 { for i in 0..7 { self.whim.0[i] = 1.0 + m.slip * (2.0 * self.rng.f() - 1.0); } }
     }
 
     /// One full turn. `rolled` = the dice were already thrown this turn.
@@ -871,15 +998,16 @@ impl<'a> Sim<'a> {
         let np = N;
         self.s.fresh = Cards(0);
         self.s.dev_used = false;
+        self.new_turn::<N>(p);
         if !rolled {
             if self.s.dev[p].get(KNIGHT) > 0 { self.play_knight::<N>(p); if self.won(p) { return true; } }
             let r = self.dice.dice();
             if r == 7 {
-                for q in 0..np { if self.s.hand[q].total() > 7 { self.discard(q); } }
+                for q in 0..np { if self.s.hand[q].total() > 7 { self.discard::<N>(q); } }
                 self.move_robber::<N>(p);
             } else { self.produce::<N>(r); }
         }
-        let mut trades = 0;
+        let mut offers = 0;
         let mut skip = 0u8;
         for _ in 0..24 {
             let before = self.plan_i;
@@ -892,18 +1020,21 @@ impl<'a> Sim<'a> {
             // road goal that cannot be extended any more
             if t.goal == Goal::Road && hand.has(C_ROAD) { if p == self.hero && self.plan_i < self.plan.len() { self.plan_i += 1; } skip |= 2; continue; }
             if (t.goal == Goal::Road || t.dist > 0) && !hand.has(C_ROAD) { t.cost = C_ROAD; }
-            if self.bank_trade(p, t.cost, false) { continue; }
-            if trades < 2 && self.player_trade::<N>(p, t.cost) { trades += 1; continue; }
+            if self.bank_trade::<N>(p, t.cost, false) { continue; }
+            let mut dealt = false;
+            let mut again = false;
+            while offers < self.mind[p].patience && !dealt { offers += 1; dealt = self.player_trade::<N>(p, t.cost, again); again = true; }
+            if dealt { continue; }
             // spend true surplus without delaying the main target
             let spare = self.s.hand[p].minus(t.cost);
             if spare.has(C_CITY) && self.s.sett[p] != 0 && self.s.city[p].count_ones() < 4 {
                 self.best_city(p);
-                self.pay(p, C_CITY); self.put_city(p, self.d[p].city_n as usize); if self.won(p) { return true; } continue;
+                self.pay::<N>(p, C_CITY); self.put_city(p, self.d[p].city_n as usize); if self.won(p) { return true; } continue;
             }
             const BUY: Target = Target { goal: Goal::Dev, dist: 0, cost: C_DEV };
             if spare.has(C_DEV) && self.act::<N>(p, &BUY) { if self.won(p) { return true; } continue; }
             if self.s.hand[p].total() > 7 {
-                if self.bank_trade(p, t.cost, true) { continue; }
+                if self.bank_trade::<N>(p, t.cost, true) { continue; }
                 if self.act::<N>(p, &BUY) { if self.won(p) { return true; } continue; }
             }
             break;
@@ -946,7 +1077,7 @@ impl<'a> Sim<'a> {
                 if v > b { b = v; be = e; }
             }
             if be != NONE { self.put_road_d(p, be as usize); }
-            if i >= np { for &h in &self.t.node_hex[n] { if h != NONE && self.b.res[h as usize] < 5 { let r = self.b.res[h as usize] as usize; self.s.hand[p].add(r, 1); self.s.bank.sub(r, 1); } } }
+            if i >= np { for &h in &self.t.node_hex[n] { if h != NONE && self.b.res[h as usize] < 5 { let r = self.b.res[h as usize] as usize; self.s.hand[p].add(r, 1); self.s.bank.sub(r, 1); self.bel.gain::<4>(p, Cards(1 << (8 * r))); } } }
         }
     }
 
@@ -963,6 +1094,7 @@ impl<'a> Sim<'a> {
             if a.reach_ok { assert!(a.level == b.level && a.visited == b.visited, "reach"); }
         }
         for r in 0..13 { assert!(self.gain[r].0 == m.gain[r].0, "gain table"); }
+        for o in 0..s.np as usize { for q in 0..s.np as usize { if o != q { self.bel.check(o, q, s.hand[q].total()); } } }
         let np = s.np as usize;
         for i in 0..5 { let h: u32 = (0..np).map(|p| s.hand[p].get(i) as u32).sum(); assert_eq!(h + s.bank.get(i) as u32, 19, "card conservation"); }
         let mut occ = 0;

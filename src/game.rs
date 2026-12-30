@@ -107,6 +107,8 @@ struct Derived {
     city_ok: bool,
     val_ok: bool,
     reach_ok: bool,
+    /// the road network may contain a loop
+    looped: bool,
     ports: u8,
     pts: u8,
     pips: Cards,
@@ -115,7 +117,7 @@ struct Derived {
     on: Hexes,
 }
 const D0: Derived = Derived { rate: F8::ZERO, inv: F8::ZERO, val: [0.0; 64], level: [0; 5], visited: 0, site_v: [0.0; 4], site_n: [NONE; 4], city_v: 0.0, city_n: 0,
-    site_key: NONE, city_ok: false, val_ok: false, reach_ok: false, ports: 0, pts: 0, pips: Cards(0), ratio: Cards::new([4; 5]), on: Hexes([0.0; 24]) };
+    site_key: NONE, city_ok: false, val_ok: false, reach_ok: false, looped: false, ports: 0, pts: 0, pips: Cards(0), ratio: Cards::new([4; 5]), on: Hexes([0.0; 24]) };
 
 #[derive(Clone, Copy)]
 struct Target { goal: Goal, dist: u8, cost: Cards }
@@ -208,6 +210,10 @@ impl<'a> Sim<'a> {
         for p in 0..self.s.np as usize {
             self.d[p] = D0;
             for (set, m) in [(self.s.sett[p], 1), (self.s.city[p], 2)] { let mut x = set; while x != 0 { let n = x.trailing_zeros() as usize; x &= x - 1; self.collect(p, n, m); } }
+            let own = self.s.roads[p];
+            let (mut left, mut groups) = (ends(own), 0);
+            while left != 0 { groups += 1; let mut front = left & left.wrapping_neg(); while front != 0 { left &= !front; front = step(front, own) & left; } }
+            self.d[p].looped = own.count_ones() + groups > ends(own).count_ones();
             self.d[p].pts = self.s.sett[p].count_ones() as u8 + 2 * self.s.city[p].count_ones() as u8 + 2 * (self.s.road_own == p as u8) as u8 + 2 * (self.s.army_own == p as u8) as u8;
         }
         for p in 0..self.s.np as usize { self.refresh(p); self.build_reach(p); self.values(p); }
@@ -298,21 +304,39 @@ impl<'a> Sim<'a> {
         best
     }
 
+    /// Longest trail from `n` over `own`. Road networks are nearly always trees, where this is just the depth
+    /// of a breadth-first walk done with shifts; the recursive search is only for networks containing a loop.
+    #[inline(always)]
+    fn depth(&self, looped: bool, own: u128, enemy: u64, n: usize) -> u8 {
+        if enemy >> n & 1 == 1 { return 0; }
+        if looped { return go(self.t, own, enemy, n); }
+        let (mut seen, mut front, mut d) = (1u64 << n, 1u64 << n, 0);
+        loop {
+            let next = step(front, own) & !seen;
+            if next == 0 { return d; }
+            d += 1;
+            seen |= next;
+            front = next & !enemy;
+        }
+    }
+    /// Are the two ends of `e` already joined by `own`? Corners in `stop` cannot be passed.
+    #[inline(always)]
+    fn joined(&self, own: u128, stop: u64, a: usize, b: usize) -> bool {
+        let (mut seen, mut front) = (1u64 << a, 1u64 << a);
+        while front != 0 { front = step(front & !stop, own) & !seen; seen |= front; if seen >> b & 1 == 1 { return true; } }
+        false
+    }
+
     /// Road length after adding edge `e` (not yet in the set). Only trails through `e` can beat the old record.
-    fn len_with(&self, p: usize, e: usize) -> u8 {
-        let own = self.s.roads[p];
-        let enemy = self.s.occ & !(self.s.sett[p] | self.s.city[p]);
-        let [a, b] = self.t.edge_nodes[e];
-        let (a, b) = (a as usize, b as usize);
+    /// `da`, `db`: longest trails from the two ends.
+    #[inline(always)]
+    fn len_with(&self, p: usize, e: usize, enemy: u64, da: u8, db: u8) -> u8 {
         let base = self.s.road_len[p];
-        let (ea, eb) = (enemy >> a & 1 == 1, enemy >> b & 1 == 1);
-        let da = if ea { 0 } else { go(self.t, own, enemy, a) };
-        let db = if eb { 0 } else { go(self.t, own, enemy, b) };
         if da > 0 && db > 0 {
             // both ends already have roads: if they are connected the two halves may share edges
-            let (mut seen, mut front) = (1u64 << a, 1u64 << a);
-            while front != 0 { front = step(front & !enemy, own) & !seen; seen |= front; }
-            if seen >> b & 1 == 1 { return self.longest_of(own | 1 << e, enemy).max(base); }
+            let own = self.s.roads[p];
+            let [a, b] = self.t.edge_nodes[e];
+            if self.joined(own, enemy, a as usize, b as usize) { return self.longest_of(own | 1 << e, enemy).max(base); }
         }
         base.max(1 + da + db)
     }
@@ -338,7 +362,15 @@ impl<'a> Sim<'a> {
     fn pay(&mut self, p: usize, c: Cards) { self.s.hand[p].0 -= c.0; self.s.bank.0 += c.0; }
 
     pub fn put_road<const N: usize>(&mut self, p: usize, e: usize) {
-        let l = self.len_with(p, e);
+        let own = self.s.roads[p];
+        let enemy = self.s.occ & !(self.s.sett[p] | self.s.city[p]);
+        let [a, b] = self.t.edge_nodes[e];
+        let (a, b) = (a as usize, b as usize);
+        let loop_ = self.d[p].looped;
+        let (da, db) = (self.depth(loop_, own, enemy, a), self.depth(loop_, own, enemy, b));
+        let l = self.len_with(p, e, enemy, da, db);
+        let touched = ends(own);
+        if !loop_ && touched >> a & touched >> b & 1 == 1 && self.joined(own, 0, a, b) { self.d[p].looped = true; }
         self.s.roads[p] |= 1 << e;
         self.s.all_roads |= 1 << e;
         let longer = l != self.s.road_len[p];
@@ -470,10 +502,14 @@ impl<'a> Sim<'a> {
         let near = (net | net >> 1) as u128 | ((net | net >> 11) as u128) << 64;
         let mut cand = near & self.t.all_edges & !self.s.all_roads;
         let base = self.s.road_len[p];
+        let own = self.s.roads[p];
+        let (mut known, mut dep) = (0u64, [0u8; NN]);
         let (mut best, mut bs) = (NONE, 0i32);
         while cand != 0 {
             let i = cand.trailing_zeros() as usize; cand &= cand - 1;
-            let l = self.len_with(p, i);
+            let [a, b] = self.t.edge_nodes[i];
+            for n in [a as usize, b as usize] { if known >> n & 1 == 0 { known |= 1 << n; dep[n] = self.depth(self.d[p].looped, own, enemy, n); } }
+            let l = self.len_with(p, i, enemy, dep[a as usize], dep[b as usize]);
             if l > base {
                 let mut free = 0;
                 let mut y = self.t.edge_mask[i] & !net & !enemy;
@@ -677,35 +713,42 @@ impl<'a> Sim<'a> {
 
     /// Swap surplus cards with another player when it suits both.
     fn player_trade<const N: usize>(&mut self, p: usize, cost: Cards) -> bool {
-        let np = N;
         let myvp = self.vis(p);
         if myvp + 2 > self.rules.vp_to_win { return false; }
         let hand = self.s.hand[p];
         let spare = hand.minus(cost);
         let miss = cost.minus(hand);
-        for m in 0..5 {
-            if miss.get(m) == 0 { continue; }
-            let start = self.rng.below(np as u32) as usize;
+        // what each partner would want in return: what they lack, else what we have most of
+        let mut open = [false; 4];
+        let mut offer = [0u32; 4];
+        for q in 0..N {
+            open[q] = q != p && self.vis(q) + 2 <= self.rules.vp_to_win;
+            let lack = self.s.want[q].minus(self.s.hand[q]);
+            let mut k = 0u32;
+            for i in 0..5 {
+                let sp = spare.get(i) as u32;
+                let v = (sp + if lack.get(i) > 0 { 10 } else { 0 }) << 3 | (7 - i as u32);
+                k = k.max(if sp > 0 { v } else { 0 });
+            }
+            offer[q] = k;
+        }
+        // chance of a yes, by [we ask for their surplus][we offer what they need]
+        const YES: [[f32; 2]; 2] = [[0.0, 0.15], [0.35, 1.0]];
+        let mood = if myvp >= 7 { 0.4 } else { 1.0 };
+        let mut left = miss.0;
+        while left != 0 {
+            let m = left.trailing_zeros() as usize / 8;
+            left &= !(0xFF << (8 * m));
+            let start = self.rng.below(N as u32) as usize;
             if spare.0 == 0 { continue; }
-            for j in 0..np {
-                let mut q = start + j;
-                if q >= np { q -= np; }
+            for j in 0..N {
+                let q = if start + j >= N { start + j - N } else { start + j };
                 let have = self.s.hand[q].get(m);
-                if q == p || have == 0 || self.vis(q) + 2 > self.rules.vp_to_win { continue; }
+                if !(open[q] & (have > 0)) { continue; }
                 let extra = have > self.s.want[q].get(m);
-                // offer what they need most, else what we have most of
-                let lack = self.s.want[q].minus(self.s.hand[q]);
-                let (mut g, mut gv) = (9, 0i32);
-                for i in 0..5 {
-                    let sp = spare.get(i) as i32;
-                    if sp == 0 { continue; }
-                    let v = sp + if lack.get(i) > 0 { 10 } else { 0 };
-                    if v > gv { gv = v; g = i; }
-                }
-                let useful = gv > 10;
-                let mut pr = if extra && useful { 1.0 } else if extra { 0.35 } else if useful { 0.15 } else { 0.0 };
-                if myvp >= 7 { pr *= 0.4; }
-                if self.rng.f() < pr * self.rules.accept {
+                let useful = offer[q] >> 3 > 10;
+                if self.rng.f() < YES[extra as usize][useful as usize] * mood * self.rules.accept {
+                    let g = 7 - (offer[q] & 7) as usize;
                     self.s.hand[p].sub(g, 1); self.s.hand[q].add(g, 1);
                     self.s.hand[q].sub(m, 1); self.s.hand[p].add(m, 1);
                     self.trades += 1;
@@ -905,7 +948,7 @@ impl<'a> Sim<'a> {
         m.rebuild();
         for p in 0..s.np as usize {
             let (a, b) = (&self.d[p], &m.d[p]);
-            assert!(a.pts == b.pts && a.pips == b.pips && a.ratio == b.ratio && a.rate.0 == b.rate.0 && a.inv.0 == b.inv.0 && a.on.0 == b.on.0, "derived state");
+            assert!(a.pts == b.pts && a.pips == b.pips && a.ratio == b.ratio && a.rate.0 == b.rate.0 && a.inv.0 == b.inv.0 && a.on.0 == b.on.0 && a.looped == b.looped, "derived state");
             if a.val_ok { assert!(a.val == b.val, "corner values"); }
             if a.reach_ok { assert!(a.level == b.level && a.visited == b.visited, "reach"); }
         }

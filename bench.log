@@ -12,3 +12,5 @@
  16.08 ->  15.59 us/game   +3.5%   117.5 ->  110.8k instr  same results  KEPT  robber: victim without a branch
  15.11 ->  14.75 us/game   +0.5%   110.8 ->  108.5k instr  same results  KEPT  pick best option with a vector argmax
  14.81 ->  14.58 us/game   +0.1%   108.5 ->  106.7k instr  same results  KEPT  loops over players with a fixed length (const generics)
+ 14.75 ->  14.09 us/game   +9.0%   106.7 ->  108.4k instr  same results  KEPT  player trades: fewer branches
+ 14.19 ->  13.28 us/game   +7.0%   108.4 ->   97.3k instr  same results  KEPT  road length: bit-parallel walk for trees, memo per corner

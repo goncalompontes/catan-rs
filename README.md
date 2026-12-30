@@ -11,6 +11,7 @@ About 90,000 full games per second on a 2-core 2.1 GHz Xeon (roughly 20 µs per 
 
 Keep a game file, log what happens, and ask for the next move:
 
+    cargo build --release
     target/release/catan do games/tonight.txt "red roll 8" "build road 6:S" "end"
     target/release/catan advise games/tonight.txt
 
@@ -21,6 +22,10 @@ Keep a game file, log what happens, and ask for the next move:
 
 It compares every legal move, including trades, discards and the robber, using only what you have told it. Positions can
 be read from a photo with `tools/photo.py`, which also draws the recommended place on the photo.
+
+In 120 full three-player games against the simulated players, told only what someone at the table would see and given
+a quarter of a second per decision, it won 86.7% (±6.1). The ordinary bot in the same seats won 49.2% (±8.9). Real
+people are not the simulated players, so expect less at a real table.
 
 [docs/playing.md](docs/playing.md) explains all of it, and [skill/SKILL.md](skill/SKILL.md) is a ready-made instruction
 file for an AI agent that plays for you from photos.

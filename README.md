@@ -88,6 +88,10 @@ The state fits in L1, so instructions and unpredictable branches matter more tha
 `selftest` checks the rules after every turn of thousands of random games, and prints a fingerprint of all results.
 `--features portable` builds the plain-Rust kernels, which must give the same fingerprint.
 
+## License
+
+MIT, see [LICENSE](LICENSE).
+
 ---
 
 An unofficial fan project, not affiliated with or endorsed by Catan GmbH or Catan Studio.

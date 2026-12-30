@@ -18,3 +18,10 @@
  14.00 ->  13.89 us/game   +0.9%   101.7 ->  101.9k instr  same results  KEPT  bank trades: test feasibility up front
  13.89 ->  14.33 us/game   -2.4%   101.9 ->  104.6k instr  same results  -     estimates: always do 3 Newton steps before testing
  14.01 ->  13.24 us/game   +5.6%   101.9 ->   97.4k instr  same results  KEPT  revert vector sites
+ 13.28 ->  13.25 us/game   +0.1%    97.4 ->   96.2k instr  same results  KEPT  player trades: leave early with nothing to offer
+ 13.06 ->  13.01 us/game   +0.3%    96.2 ->   96.2k instr  same results  KEPT  keep rare code out of the hot function
+ 13.01 ->  13.05 us/game   -0.0%    96.2 ->   96.2k instr  same results  -     layout: big value table last, hot scalars together
+ 12.98 ->  12.60 us/game   +2.9%    96.2 ->    0.0k instr  same results  -     native CPU build
+ 12.96 ->  12.63 us/game   +2.7%    96.2 ->    0.0k instr  same results  -     native + more inlining
+ 12.96 ->  14.80 us/game  -12.4%    96.2 ->  100.6k instr  same results  -     opt-level 2
+ 12.98 ->  12.97 us/game   -0.2%    96.2 ->   96.2k instr  same results  -     scores: build the vector in registers (no store-forward stall)

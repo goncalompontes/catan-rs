@@ -494,6 +494,7 @@ impl<'a> Sim<'a> {
     }
 
     /// Edge that most extends p's longest road, or NONE when nothing helps.
+    #[inline(never)]
     fn best_extension(&self, p: usize) -> u8 {
         let mine = self.s.sett[p] | self.s.city[p];
         let enemy = self.s.occ & !mine;
@@ -667,6 +668,7 @@ impl<'a> Sim<'a> {
         }
     }
 
+    #[cold]
     fn discard(&mut self, p: usize) {
         let mut k = self.s.hand[p].total() / 2;
         while k > 0 {
@@ -697,6 +699,7 @@ impl<'a> Sim<'a> {
         if self.track { for p in 0..np { for k in 0..5 { self.gained[p][k] += Cards(g.0[p]).get(k) as u16; } } }
     }
 
+    #[inline(never)]
     fn play_knight<const N: usize>(&mut self, p: usize) {
         self.s.dev[p].sub(KNIGHT, 1);
         self.s.knights[p] += 1;
@@ -718,6 +721,8 @@ impl<'a> Sim<'a> {
         let hand = self.s.hand[p];
         let spare = hand.minus(cost);
         let miss = cost.minus(hand);
+        // nothing to offer: only the dice of chance move on
+        if spare.0 == 0 { let mut k = miss.0; while k != 0 { k &= !(0xFF << (k.trailing_zeros() / 8 * 8)); self.rng.below(N as u32); } return false; }
         // what each partner would want in return: what they lack, else what we have most of
         let mut open = [false; 4];
         let mut offer = [0u32; 4];
@@ -740,7 +745,6 @@ impl<'a> Sim<'a> {
             let m = left.trailing_zeros() as usize / 8;
             left &= !(0xFF << (8 * m));
             let start = self.rng.below(N as u32) as usize;
-            if spare.0 == 0 { continue; }
             for j in 0..N {
                 let q = if start + j >= N { start + j - N } else { start + j };
                 let have = self.s.hand[q].get(m);

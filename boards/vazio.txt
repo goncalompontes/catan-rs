@@ -1,0 +1,13 @@
+players blue red yellow
+hero blue
+turn blue preroll
+hexes O5 W2 S6  O10 S9 O4 S3  S8 D L11 L5 B8  B4 W3 L6 B10  L11 W12 W9
+port 7:N 3:1
+port 12:NE sheep
+port 17:NE ore
+port 18:SE 3:1
+port 15:S wheat
+port 6:S 3:1
+port 1:SW wood
+port 0:NW 3:1
+port 3:N brick

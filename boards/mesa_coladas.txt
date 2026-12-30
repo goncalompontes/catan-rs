@@ -1,0 +1,29 @@
+# Hexes are numbered column by column (columns of 3,4,5,4,3), left to right, top to bottom.
+# L wood  B brick  S sheep  W wheat  O ore  D desert
+# Corners: E SE SW W NW NE   Sides: N NE SE S SW NW
+players blue red yellow
+hero blue
+turn blue preroll
+hexes O5 W2 S6  O10 S9 O4 S3  S8 D L11 L5 B8  B4 W3 L6 B10  L11 W12 W9
+port 7:N 3:1
+port 12:NE sheep
+port 17:NE ore
+port 18:SE 3:1
+port 15:S wheat
+port 6:S 3:1
+port 1:SW wood
+port 0:NW 3:1
+port 3:N brick
+settle blue 7:SE 12:SE
+road blue 7:SW 7:S 12:S
+settle red 3:SW 4:W 5:SE 10:SW 11:W
+road red 0:SE 0:S 10:SW 11:NW
+settle yellow 1:SE 14:E 18:W 11:E
+road yellow 1:S 14:SE 14:S 10:SE 11:NE
+hand blue wood 0 brick 1 sheep 1 wheat 1 ore 0
+hand red ?3
+hand yellow ?3
+knights blue 1
+robber 10
+distance off
+accept 0.5

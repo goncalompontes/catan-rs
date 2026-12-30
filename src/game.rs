@@ -317,9 +317,9 @@ impl<'a> Sim<'a> {
         base.max(1 + da + db)
     }
 
-    fn road_title(&mut self) {
+    fn road_title<const N: usize>(&mut self) {
         let s = &mut self.s;
-        let np = s.np as usize;
+        let np = N;
         let old = s.road_own;
         let mx = *s.road_len[..np].iter().max().unwrap();
         if old != NONE && s.road_len[old as usize] == mx && mx >= 5 { return; }
@@ -337,30 +337,30 @@ impl<'a> Sim<'a> {
     #[inline(always)]
     fn pay(&mut self, p: usize, c: Cards) { self.s.hand[p].0 -= c.0; self.s.bank.0 += c.0; }
 
-    pub fn put_road(&mut self, p: usize, e: usize) {
+    pub fn put_road<const N: usize>(&mut self, p: usize, e: usize) {
         let l = self.len_with(p, e);
         self.s.roads[p] |= 1 << e;
         self.s.all_roads |= 1 << e;
         let longer = l != self.s.road_len[p];
         self.s.road_len[p] = l;
-        if longer { self.road_title(); }
-        for q in 0..self.s.np as usize { if q == p || (self.d[q].reach_ok && self.uses(q, e)) { self.d[q].reach_ok = false; } }
+        if longer { self.road_title::<N>(); }
+        for q in 0..N { if q == p || (self.d[q].reach_ok && self.uses(q, e)) { self.d[q].reach_ok = false; } }
     }
-    pub fn put_settle(&mut self, p: usize, n: usize) {
+    pub fn put_settle<const N: usize>(&mut self, p: usize, n: usize) {
         self.s.sett[p] |= 1 << n;
         self.s.occ |= 1 << n;
         let mut shut = 1u64 << n;
         if self.rules.distance { shut |= self.t.nbr[n]; }
         self.s.blocked |= shut;
         let mut cut = false;
-        for q in 0..self.s.np as usize {
+        for q in 0..N {
             let d = &mut self.d[q];
             if d.visited & shut != 0 { d.site_key = NONE; }
             if q == p { if d.level[0] >> n & 1 == 0 { d.reach_ok = false; } continue; }
             if d.visited >> n & 1 == 1 { d.reach_ok = false; }
             if (self.s.roads[q] & self.t.edge_nbr[n]).count_ones() >= 2 { self.s.road_len[q] = self.longest(q); cut = true; }
         }
-        if cut { self.road_title(); }
+        if cut { self.road_title::<N>(); }
         self.d[p].pts += 1;
         self.collect(p, n, 1);
         self.refresh(p);
@@ -374,6 +374,10 @@ impl<'a> Sim<'a> {
     }
     /// Turns a freshly placed settlement into a city (board setup).
     pub fn upgrade(&mut self, p: usize, n: usize) { self.put_city(p, n); }
+
+    // same operations for callers that do not know the player count at compile time
+    pub fn put_road_d(&mut self, p: usize, e: usize) { match self.s.np { 2 => self.put_road::<2>(p, e), 3 => self.put_road::<3>(p, e), _ => self.put_road::<4>(p, e) } }
+    pub fn put_settle_d(&mut self, p: usize, n: usize) { match self.s.np { 2 => self.put_settle::<2>(p, n), 3 => self.put_settle::<3>(p, n), _ => self.put_settle::<4>(p, n) } }
 
     // ---------- map search ----------
     /// Corners first reached at each road distance (0-4).
@@ -520,7 +524,7 @@ impl<'a> Sim<'a> {
         Some(Target { goal: g, dist, cost })
     }
 
-    fn choose(&mut self, p: usize, skip: u8) -> Option<Target> {
+    fn choose<const N: usize>(&mut self, p: usize, skip: u8) -> Option<Target> {
         if p == self.hero {
             while self.plan_i < self.plan.len() {
                 let g = self.plan[self.plan_i];
@@ -529,7 +533,7 @@ impl<'a> Sim<'a> {
             }
         }
         let st = self.style[p];
-        let np = self.s.np as usize;
+        let np = N;
         let goal = self.rules.vp_to_win;
         let mut lead = 0;
         for q in 0..np { lead = lead.max(self.d[q].pts); }
@@ -583,8 +587,8 @@ impl<'a> Sim<'a> {
         })
     }
 
-    fn move_robber(&mut self, p: usize) {
-        let np = self.s.np as usize;
+    fn move_robber<const N: usize>(&mut self, p: usize) {
+        let np = N;
         let mut thr = [0f32; 4];
         let mut vic = [0f32; 4];
         for q in 0..np {
@@ -599,7 +603,7 @@ impl<'a> Sim<'a> {
         for q in 0..np {
             let c = &self.d[q].on.0;
             if q == p { for h in 0..24 { v[h] -= 60.0 * c[h] * self.b.pip_f[h].max(0.5); } }
-            else { for h in 0..24 { v[h] += c[h] * self.b.pip_f[h] * thr[q]; vv[h] = vv[h].max(if c[h] > 0.0 { vic[q] } else { 0.0 }); } }
+            else { for h in 0..24 { v[h] += c[h] * self.b.pip_f[h] * thr[q]; vv[h] = vv[h].max(c[h].min(1.0) * vic[q]); } }
         }
         let (mut best, mut bh) = (f32::MIN, 0);
         for h in 0..NH {
@@ -611,12 +615,12 @@ impl<'a> Sim<'a> {
         for q in 0..np { if q != p && self.d[q].on.0[bh] > 0.0 { bt |= 1 << q; } }
         let (mut vv, mut vq) = (0.0, NONE);
         for q in 0..np { if bt >> q & 1 == 1 && vic[q] > vv { vv = vic[q]; vq = q as u8; } }
-        self.rob(p, bh, vq);
+        self.rob::<N>(p, bh, vq);
     }
-    pub fn rob(&mut self, p: usize, h: usize, victim: u8) {
+    pub fn rob<const N: usize>(&mut self, p: usize, h: usize, victim: u8) {
         let m = self.t.hex_mask[h] | self.t.hex_mask[self.s.robber as usize];
         self.s.robber = h as u8;
-        for q in 0..self.s.np as usize { if (self.s.sett[q] | self.s.city[q]) & m != 0 { self.refresh(q); } }
+        for q in 0..N { if (self.s.sett[q] | self.s.city[q]) & m != 0 { self.refresh(q); } }
         if victim != NONE {
             let v = victim as usize;
             let c = self.s.hand[v].total();
@@ -636,8 +640,8 @@ impl<'a> Sim<'a> {
         }
     }
 
-    pub fn produce(&mut self, r: usize) {
-        let np = self.s.np as usize;
+    pub fn produce<const N: usize>(&mut self, r: usize) {
+        let np = N;
         let mut g = self.gain[r];
         let h = self.s.robber as usize;
         if self.b.num[h] as usize == r && self.b.res[h] < 5 { for p in 0..np { g.0[p] -= (self.on_hex(p, h) as u64) << (8 * self.b.res[h]); } }
@@ -657,7 +661,7 @@ impl<'a> Sim<'a> {
         if self.track { for p in 0..np { for k in 0..5 { self.gained[p][k] += Cards(g.0[p]).get(k) as u16; } } }
     }
 
-    fn play_knight(&mut self, p: usize) {
+    fn play_knight<const N: usize>(&mut self, p: usize) {
         self.s.dev[p].sub(KNIGHT, 1);
         self.s.knights[p] += 1;
         self.s.dev_used = true;
@@ -668,12 +672,12 @@ impl<'a> Sim<'a> {
             self.d[p].pts += 2;
             self.s.army_own = p as u8;
         }
-        self.move_robber(p);
+        self.move_robber::<N>(p);
     }
 
     /// Swap surplus cards with another player when it suits both.
-    fn player_trade(&mut self, p: usize, cost: Cards) -> bool {
-        let np = self.s.np as usize;
+    fn player_trade<const N: usize>(&mut self, p: usize, cost: Cards) -> bool {
+        let np = N;
         let myvp = self.vis(p);
         if myvp + 2 > self.rules.vp_to_win { return false; }
         let hand = self.s.hand[p];
@@ -737,17 +741,17 @@ impl<'a> Sim<'a> {
     }
 
     /// Executes one step toward the target if affordable. Returns true if something was built.
-    fn act(&mut self, p: usize, t: &Target) -> bool {
+    fn act<const N: usize>(&mut self, p: usize, t: &Target) -> bool {
         let h = self.s.hand[p];
         match t.goal {
             Goal::City(n) => if h.has(C_CITY) { self.pay(p, C_CITY); self.put_city(p, n as usize); return true; },
             Goal::Settle(n) => {
-                if t.dist == 0 { if h.has(C_SETTLE) { self.pay(p, C_SETTLE); self.put_settle(p, n as usize); return true; } }
-                else if h.has(C_ROAD) { self.pay(p, C_ROAD); let e = self.first_road(p, n as usize); self.put_road(p, e as usize); return true; }
+                if t.dist == 0 { if h.has(C_SETTLE) { self.pay(p, C_SETTLE); self.put_settle::<N>(p, n as usize); return true; } }
+                else if h.has(C_ROAD) { self.pay(p, C_ROAD); let e = self.first_road(p, n as usize); self.put_road::<N>(p, e as usize); return true; }
             }
             Goal::Road => if h.has(C_ROAD) {
                 let e = self.best_extension(p);
-                if e != NONE { self.pay(p, C_ROAD); self.put_road(p, e as usize); return true; }
+                if e != NONE { self.pay(p, C_ROAD); self.put_road::<N>(p, e as usize); return true; }
             },
             Goal::Army | Goal::Dev => if h.has(C_DEV) && self.s.deck_n > 0 {
                 self.pay(p, C_DEV);
@@ -764,7 +768,7 @@ impl<'a> Sim<'a> {
         false
     }
 
-    fn play_dev(&mut self, p: usize, t: &Target) -> bool {
+    fn play_dev<const N: usize>(&mut self, p: usize, t: &Target) -> bool {
         // playable road building, plenty or monopoly cards, tested together
         let ready = Cards(self.s.dev[p].0 - self.s.fresh.0);
         if self.s.dev_used || ready.0 >> 16 == 0 { return false; }
@@ -778,7 +782,7 @@ impl<'a> Sim<'a> {
                     if self.s.blocked >> n & 1 == 0 && d.visited >> n & 1 == 1 && d.level[0] >> n & 1 == 0 { e = self.first_road(p, n as usize); }
                 }
                 if e == NONE { e = self.best_extension(p); }
-                if e != NONE { self.put_road(p, e as usize); }
+                if e != NONE { self.put_road::<N>(p, e as usize); }
             }
             return true;
         }
@@ -793,7 +797,7 @@ impl<'a> Sim<'a> {
             return true;
         }
         if ready.get(MONO) > 0 {
-            let np = self.s.np as usize;
+            let np = N;
             let (mut bi, mut bc) = (9, 1);
             for i in 0..5 { if short.get(i) > 0 { let c: u8 = (0..np).filter(|q| *q != p).map(|q| self.s.hand[q].get(i)).sum(); if c > bc { bc = c; bi = i; } } }
             if bi < 9 {
@@ -807,32 +811,36 @@ impl<'a> Sim<'a> {
 
     /// One full turn. `rolled` = the dice were already thrown this turn.
     pub fn turn(&mut self, p: usize, rolled: bool) -> bool {
-        let np = self.s.np as usize;
+        // compiled once per player count, so every loop over players has a fixed length
+        match self.s.np { 2 => self.turn_n::<2>(p, rolled), 3 => self.turn_n::<3>(p, rolled), _ => self.turn_n::<4>(p, rolled) }
+    }
+    fn turn_n<const N: usize>(&mut self, p: usize, rolled: bool) -> bool {
+        let np = N;
         self.s.fresh = Cards(0);
         self.s.dev_used = false;
         if !rolled {
-            if self.s.dev[p].get(KNIGHT) > 0 { self.play_knight(p); if self.won(p) { return true; } }
+            if self.s.dev[p].get(KNIGHT) > 0 { self.play_knight::<N>(p); if self.won(p) { return true; } }
             let r = self.dice.dice();
             if r == 7 {
                 for q in 0..np { if self.s.hand[q].total() > 7 { self.discard(q); } }
-                self.move_robber(p);
-            } else { self.produce(r); }
+                self.move_robber::<N>(p);
+            } else { self.produce::<N>(r); }
         }
         let mut trades = 0;
         let mut skip = 0u8;
         for _ in 0..24 {
             let before = self.plan_i;
-            let Some(mut t) = self.choose(p, skip) else { break };
+            let Some(mut t) = self.choose::<N>(p, skip) else { break };
             if p == self.hero { for k in before..self.plan_i { self.plan_done[k.min(11)] = self.round; } }
             self.s.want[p] = t.cost;
-            if self.play_dev(p, &t) { if self.won(p) { return true; } continue; }
-            if self.act(p, &t) { if self.won(p) { return true; } continue; }
+            if self.play_dev::<N>(p, &t) { if self.won(p) { return true; } continue; }
+            if self.act::<N>(p, &t) { if self.won(p) { return true; } continue; }
             let hand = self.s.hand[p];
             // road goal that cannot be extended any more
             if t.goal == Goal::Road && hand.has(C_ROAD) { if p == self.hero && self.plan_i < self.plan.len() { self.plan_i += 1; } skip |= 2; continue; }
             if (t.goal == Goal::Road || t.dist > 0) && !hand.has(C_ROAD) { t.cost = C_ROAD; }
             if self.bank_trade(p, t.cost, false) { continue; }
-            if trades < 2 && self.player_trade(p, t.cost) { trades += 1; continue; }
+            if trades < 2 && self.player_trade::<N>(p, t.cost) { trades += 1; continue; }
             // spend true surplus without delaying the main target
             let spare = self.s.hand[p].minus(t.cost);
             if spare.has(C_CITY) && self.s.sett[p] != 0 && self.s.city[p].count_ones() < 4 {
@@ -840,10 +848,10 @@ impl<'a> Sim<'a> {
                 self.pay(p, C_CITY); self.put_city(p, self.d[p].city_n as usize); if self.won(p) { return true; } continue;
             }
             const BUY: Target = Target { goal: Goal::Dev, dist: 0, cost: C_DEV };
-            if spare.has(C_DEV) && self.act(p, &BUY) { if self.won(p) { return true; } continue; }
+            if spare.has(C_DEV) && self.act::<N>(p, &BUY) { if self.won(p) { return true; } continue; }
             if self.s.hand[p].total() > 7 {
                 if self.bank_trade(p, t.cost, true) { continue; }
-                if self.act(p, &BUY) { if self.won(p) { return true; } continue; }
+                if self.act::<N>(p, &BUY) { if self.won(p) { return true; } continue; }
             }
             break;
         }
@@ -872,7 +880,7 @@ impl<'a> Sim<'a> {
                 }
             }
             let n = n as usize;
-            self.put_settle(p, n);
+            self.put_settle_d(p, n);
             // road toward the best open corner two steps away
             let (mut b, mut be) = (f32::MIN, NONE);
             for k in 0..self.t.node_deg[n] as usize {
@@ -884,7 +892,7 @@ impl<'a> Sim<'a> {
                 v += self.rng.f();
                 if v > b { b = v; be = e; }
             }
-            if be != NONE { self.put_road(p, be as usize); }
+            if be != NONE { self.put_road_d(p, be as usize); }
             if i >= np { for &h in &self.t.node_hex[n] { if h != NONE && self.b.res[h as usize] < 5 { let r = self.b.res[h as usize] as usize; self.s.hand[p].add(r, 1); self.s.bank.sub(r, 1); } } }
         }
     }

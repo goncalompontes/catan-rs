@@ -129,10 +129,22 @@ pub fn eta8(hand: Cards, need: &[F8; 5], rate: &F8, inv: &F8, live: u8) -> F8 {
 /// Index of the largest num / (eta + t0) over the live lanes; the first one wins ties.
 #[inline(always)]
 pub fn best8(num: &F8, eta: &F8, t0: f32, live: u8) -> usize {
-    let mut s = [0f32; 8];
-    for l in 0..8 { s[l] = num.0[l] / (eta.0[l] + t0); }
-    let (mut b, mut bi) = (f32::NEG_INFINITY, 8);
-    let mut x = live;
-    while x != 0 { let l = x.trailing_zeros() as usize; x &= x - 1; if s[l] > b { b = s[l]; bi = l; } }
-    bi
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(feature = "portable")))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        let on = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(live as i32), bits), bits));
+        let s = _mm256_div_ps(_mm256_load_ps(num.0.as_ptr()), _mm256_add_ps(_mm256_load_ps(eta.0.as_ptr()), _mm256_set1_ps(t0)));
+        let s = _mm256_blendv_ps(_mm256_set1_ps(-1.0), s, on);
+        let m = _mm256_max_ps(s, _mm256_permute2f128_ps::<1>(s, s));
+        let m = _mm256_max_ps(m, _mm256_shuffle_ps::<0b01_00_11_10>(m, m));
+        let m = _mm256_max_ps(m, _mm256_shuffle_ps::<0b10_11_00_01>(m, m));
+        return _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(s, m)).trailing_zeros() as usize;
+    }
+    #[allow(unreachable_code)]
+    {
+        let (mut b, mut bi) = (-1f32, 8);
+        for l in 0..8 { let s = num.0[l] / (eta.0[l] + t0); if live >> l & 1 == 1 && s > b { b = s; bi = l; } }
+        bi
+    }
 }

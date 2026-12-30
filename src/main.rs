@@ -152,9 +152,9 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     for c in 0..5 { for _ in 0..left[c] { s.deck[s.deck_n as usize] = c as u8; s.deck_n += 1; } }
     if let Some(p) = (0..names.len()).find(|p| knights[*p] >= 3) { let m = (0..names.len()).max_by_key(|q| knights[*q]).unwrap_or(p); s.army_own = m as u8; }
     let mut m = Sim::new(t, &b, rules, [Style::DEFAULT; 4], s, 0, 9, &[]);
-    for &(p, n) in &se { assert!(m.s.occ >> n & 1 == 0, "two buildings on one corner"); m.put_settle(p, n); }
-    for &(p, n) in &ci { m.put_settle(p, n); m.upgrade(p, n); }
-    for &(p, e) in &ro { assert!(m.s.all_roads >> e & 1 == 0, "two roads on one side"); m.put_road(p, e); }
+    for &(p, n) in &se { assert!(m.s.occ >> n & 1 == 0, "two buildings on one corner"); m.put_settle_d(p, n); }
+    for &(p, n) in &ci { m.put_settle_d(p, n); m.upgrade(p, n); }
+    for &(p, e) in &ro { assert!(m.s.all_roads >> e & 1 == 0, "two roads on one side"); m.put_road_d(p, e); }
     if road_own != NONE { m.s.road_own = road_own; }
     let s = m.s;
     let id = |x: &str| names.iter().position(|n| n == x).unwrap_or(0);

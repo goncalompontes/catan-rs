@@ -1,8 +1,8 @@
 # catan: fast Catan simulator and strategy finder
 
     cargo build --release
-    target/release/catan analyze boards/mesa.txt --quick          # about 30 s on 2 cores
-    target/release/catan analyze boards/mesa.txt --json out.json  # full report
+    target/release/catan analyze boards/mesa.txt --quick          # about 10 s on 2 cores (--scale 0.05: 3 s, rougher)
+    target/release/catan analyze boards/mesa.txt --json out.json  # full report, about 1 min
     target/release/catan bench boards/mesa.txt
     target/release/catan selftest
     target/release/catan tune --iters 30                          # re-tune the bots by self-play
@@ -21,3 +21,13 @@ timeline, how wins happen, robber moves, value of each card, 1:1 trades, exact b
 Win rates are against these bots, not people. Trades are 1:1 with a fixed acceptance rate.
 Bots use hidden hands only for Monopoly and for judging whether a trade partner has a card. Plans are ordered goals, so the
 result is the best plan found, not a proof of optimal play.
+
+## Working on speed
+    ./ab.sh "what I changed"        # ~5 s plus compile: paired timing, instruction count (needs valgrind), identical-results check, log
+    ./ab.sh "what I changed" keep   # also make it the new best, if faster and identical
+    ./prof.sh                       # instructions by function and line
+    ./branches.sh                   # mispredicted branches by line (run prof.sh first)
+    ./pgo.sh                        # profile-guided build
+`bench.log` has every experiment so far, including the ones that failed.
+`--features portable` builds the plain-Rust kernels; they must give the same fingerprint as the AVX2 ones.
+The state fits in L1, so instructions and unpredictable branches matter, not cache misses.

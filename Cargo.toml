@@ -12,7 +12,7 @@ portable = []
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = false # measured: fat LTO is slower here
 codegen-units = 1
 panic = "abort"
 

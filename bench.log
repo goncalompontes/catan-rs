@@ -25,3 +25,7 @@
  12.96 ->  12.63 us/game   +2.7%    96.2 ->    0.0k instr  same results  -     native + more inlining
  12.96 ->  14.80 us/game  -12.4%    96.2 ->  100.6k instr  same results  -     opt-level 2
  12.98 ->  12.97 us/game   -0.2%    96.2 ->   96.2k instr  same results  -     scores: build the vector in registers (no store-forward stall)
+ 12.94 ->  12.60 us/game   +2.6%    96.2 ->    0.0k instr  same results  -     PGO + native + fat LTO
+ 13.07 ->  12.37 us/game   +5.6%    96.2 ->    0.0k instr  same results  -     PGO + native
+ 12.96 ->  12.54 us/game   +3.6%    96.2 ->   89.7k instr  same results  -     PGO (AVX2)
+ 13.08 ->  12.77 us/game   +1.6%    96.2 ->    0.0k instr  same results  -     native + fat LTO

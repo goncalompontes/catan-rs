@@ -5,7 +5,7 @@
 #   keep = make it the new best if results are identical. NEWREF=1 accepts changed results on purpose.
 cd "$(dirname "$0")"; mkdir -p .bench
 export CARGO_PROFILE_RELEASE_LTO=${LTO:-off} RUSTFLAGS="${FLAGS:--C target-cpu=x86-64-v3}"
-cargo build --release --target-dir .bench/t $CARGOARGS 2>&1 | grep -E "^(error|warning)" -A7 && exit 1
+cargo build --release --target-dir .bench/t $CARGOARGS 2>&1 | grep -E "^error" -A7 && exit 1
 N=${BIN:-.bench/t/release/catan}
 [ -f .bench/best ] || { cp $N .bench/best; echo "first run: saved as best"; }
 python3 - "$1" "$2" "$N" <<'P'

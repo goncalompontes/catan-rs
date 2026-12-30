@@ -51,6 +51,30 @@ fn run(t: &Topo, st: &Setup, c: &Cfg, n: u64, seed: u64, detail: bool) -> Acc {
     }).reduce(Acc::new, Acc::add)
 }
 
+/// Plays all options in growing batches on the same dice and drops an option once it is clearly behind the
+/// `keep`-th best (4 standard errors). Survivors get the full `n` games, losers a fraction.
+fn race(t: &Topo, h: usize, n: u64, seed: u64, keep: usize, count: usize, go: &(dyn Fn(usize, u64, u64) -> Acc + Sync)) -> Vec<Acc> {
+    let _ = t;
+    let mut acc: Vec<Acc> = (0..count).map(|_| Acc::new()).collect();
+    let mut live: Vec<usize> = (0..count).collect();
+    let mut done = 0;
+    let mut size = (n / 16 / CHUNK).max(1) * CHUNK;
+    while done < n && !live.is_empty() {
+        let k = size.min(n - done);
+        let new: Vec<Acc> = live.par_iter().map(|i| go(*i, k, seed + done)).collect();
+        for (i, a) in live.iter().zip(new) { let old = std::mem::replace(&mut acc[*i], Acc::new()); acc[*i] = old.add(a); }
+        done += k;
+        size = done;
+        if live.len() > keep {
+            let mut r: Vec<(f64, f64)> = live.iter().map(|i| { let a = &acc[*i]; (a.p(h), ((a.win[h] + 1) as f64).sqrt() / a.n as f64) }).collect();
+            r.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let bar = r[keep - 1];
+            live.retain(|i| { let a = &acc[*i]; let se = ((a.win[h] + 1) as f64).sqrt() / a.n as f64; a.p(h) + 4.0 * (se * se + bar.1 * bar.1).sqrt() >= bar.0 });
+        }
+    }
+    acc
+}
+
 #[inline(always)]
 fn play(st: &Setup, c: &Cfg, base: &Sim, rates: &[[f32; 5]; 4], dealt: Option<&State>, g: u64, detail: bool, a: &mut Acc, check: bool) -> i32 {
     let mut m = *base;
@@ -228,7 +252,7 @@ fn search(t: &Topo, st: &Setup, base: &Cfg, scale: f64, depth: usize, log: bool)
         // Successive halving. The first cut also looks at average points, because wins alone are noisy when they are rare.
         for (stage, (n, k)) in [(sc(2000, scale), 24usize), (sc(12000, scale), 8), (sc(60000, scale), 4)].into_iter().enumerate() {
             seed += 1 << 32;
-            res = keep.iter().map(|p| { let a = run(t, st, &Cfg { plan: p.clone(), ..base.clone() }, n, seed, false); (p.clone(), a.p(h) + if stage == 0 { 0.01 * a.vp[h] as f64 / a.n as f64 } else { 0.0 }, a.n) }).collect();
+            res = keep.par_iter().map(|p| { let a = run(t, st, &Cfg { plan: p.clone(), ..base.clone() }, n, seed, false); (p.clone(), a.p(h) + if stage == 0 { 0.01 * a.vp[h] as f64 / a.n as f64 } else { 0.0 }, a.n) }).collect();
             res.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             if stage > 0 { all.extend(res.iter().cloned()); }
             res.truncate(k);
@@ -270,18 +294,26 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     // 2. search
     eprintln!("searching plans...");
     let found = search(t, st, &base, scale, 7, true);
-    let mut finals: Vec<Vec<Goal>> = found.iter().take(6).map(|x| x.0.clone()).collect();
+    // longer versions of a plan that never get to their extra goals play identically: keep the shortest
+    let mut finals: Vec<Vec<Goal>> = vec![];
+    for f in &found {
+        if finals.len() == 5 { break; }
+        let same = |a: &Vec<Goal>, b: &Vec<Goal>| a.iter().zip(b).all(|(x, y)| x == y);
+        if let Some(q) = finals.iter_mut().find(|q| same(q, &f.0)) { if f.0.len() < q.len() && f.1 >= found[0].1 - 0.0005 { *q = f.0.clone(); } } else { finals.push(f.0.clone()); }
+    }
     let spots = reachable(t, st, st.rules, 3);
     let best_spot = found.iter().find_map(|f| f.0.iter().find(|g| matches!(g, Goal::Settle(_))).copied());
     let mut named: Vec<(String, Vec<Goal>)> = vec![("free play (bot decides)".into(), vec![]), ("longest road first".into(), vec![Goal::Road]), ("largest army first".into(), vec![Goal::Army])];
     if let Some(s) = best_spot { named.push(("best spot, then longest road".into(), vec![s, Goal::Road])); named.push(("best spot, then largest army".into(), vec![s, Goal::Army])); if let Goal::Settle(n) = s { named.push(("best spot, city there, army".into(), vec![s, Goal::City(n), Goal::Army])); } }
     let vs = sc(150_000, scale); let seed = 7u64 << 50;
-    let mut rows: Vec<(String, Vec<Goal>, Acc)> = vec![];
-    for f in finals.drain(..) { let a = run(t, st, &Cfg { plan: f.clone(), ..base.clone() }, vs, seed, false); games += a.n; rows.push((plan_name(t, b, &f), f, a)); }
-    rows.sort_by(|x, y| y.2.win[h].cmp(&x.2.win[h]));
+    let nf = finals.len();
+    let mut all: Vec<(String, Vec<Goal>)> = finals.drain(..).map(|f| (plan_name(t, b, &f), f)).collect();
+    all.extend(named.into_iter().map(|(n, p)| (format!("({n})"), p)));
+    let accs = race(t, h, vs, seed, 2, all.len(), &|i, n, s| run(t, st, &Cfg { plan: all[i].1.clone(), ..base.clone() }, n, s, false));
+    let mut rows: Vec<(String, Vec<Goal>, Acc)> = all.into_iter().zip(accs).map(|((n, p), a)| { games += a.n; (n, p, a) }).collect();
+    rows[..nf].sort_by(|x, y| y.2.p(h).partial_cmp(&x.2.p(h)).unwrap());
     let best = rows[0].1.clone();
-    for (n, p) in named { let a = run(t, st, &Cfg { plan: p.clone(), ..base.clone() }, vs, seed, false); games += a.n; rows.push((format!("({n})"), p, a)); }
-    out!("\n== PLANS, re-tested on {} fresh games each ==", vs);
+    out!("\n== PLANS, re-tested on up to {} fresh games each ==", vs);
     let _ = write!(j, ",\"plans\":[");
     for (i, (n, _, a)) in rows.iter().enumerate() {
         out!("{:5.2}% ±{:.2}  {}", 100.0 * a.p(h), 196.0 * a.se(h), n);
@@ -290,7 +322,8 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     // 3. what to aim for right now
     let mut nx: Vec<(String, f64, f64)> = vec![];
     let mut first: Vec<Goal> = vec![Goal::Army, Goal::Road, Goal::Dev]; first.extend(spots.iter().map(|x| Goal::Settle(x.0))); first.extend((0..NN as u8).filter(|n| st.s.sett[h] >> n & 1 == 1).map(Goal::City));
-    for g in first { let a = run(t, st, &Cfg { plan: vec![g], ..base.clone() }, sc(40_000, scale), seed, false); games += a.n; nx.push((goal_name(t, b, &g), a.p(h), a.se(h))); }
+    let accs = race(t, h, sc(40_000, scale), seed, 4, first.len(), &|i, n, s| run(t, st, &Cfg { plan: vec![first[i]], ..base.clone() }, n, s, false));
+    for (g, a) in first.iter().zip(accs) { games += a.n; nx.push((goal_name(t, b, g), a.p(h), a.se(h))); }
     nx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     out!("\n== FIRST TARGET (then free play) ==");
     let _ = write!(j, "],\"first\":[");
@@ -335,18 +368,10 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     out!("\n== ROBBER, if you move it now (knight or 7) ==");
     let mut rb: Vec<(String, f64, f64)> = vec![];
     let ref_win = { let a = run(t, st, &bc, sc(40_000, scale), seed, false); games += a.n; a.p(h) };
-    for hx in 0..NH {
-        if hx as u8 == st.s.robber { continue; }
-        let mut any = false;
-        for q in 0..np { if q == h { continue; }
-            if !t.hex_nodes[hx].iter().any(|n| (st.s.sett[q] | st.s.city[q]) >> n & 1 == 1) { continue; } any = true;
-            let mut s2 = st.clone(); s2.s.robber = hx as u8;
-            // stealing: one random card moves from q to you
-            let a = run_steal(t, &s2, &bc, sc(40_000, scale), seed, q); games += a.n;
-            rb.push((format!("{} and steal from {}", b.hex_name(hx), st.names[q]), a.p(h), a.se(h)));
-        }
-        let _ = any;
-    }
+    let mut opts: Vec<(usize, usize)> = vec![];
+    for hx in 0..NH { for q in 0..np { if hx as u8 != st.s.robber && q != h && t.hex_nodes[hx].iter().any(|n| (st.s.sett[q] | st.s.city[q]) >> n & 1 == 1) { opts.push((hx, q)); } } }
+    let accs = race(t, h, sc(40_000, scale), seed, 4, opts.len(), &|i, n, s| { let mut s2 = st.clone(); s2.s.robber = opts[i].0 as u8; run_steal(t, &s2, &bc, n, s, opts[i].1) });
+    for (&(hx, q), a) in opts.iter().zip(accs) { games += a.n; rb.push((format!("{} and steal from {}", b.hex_name(hx), st.names[q]), a.p(h), a.se(h))); }
     rb.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     let _ = write!(j, ",\"reference\":{ref_win:.5},\"robber\":[");
     for (i, (n, p, se)) in rb.iter().enumerate() { if i < 6 { out!("{:5.2}% ({:+.2})  {}", 100.0 * p, 100.0 * (p - ref_win), n); } let _ = write!(j, "{}{{\"move\":\"{}\",\"win\":{p:.5},\"se\":{se:.5}}}", if i > 0 { "," } else { "" }, esc(n)); }
@@ -359,11 +384,16 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     out!("{}", cv.iter().map(|(i, v)| format!("{} {:+.2}", RES[*i], 100.0 * v)).collect::<Vec<_>>().join("   "));
     out!("\n== 1:1 TRADES NOW (change in your win chance) ==");
     let mut tr: Vec<(String, f64)> = vec![];
-    for g in 0..5 { if st.s.hand[h].get(g) == 0 { continue; } for k in 0..5 { if k == g { continue; } for q in 0..np { if q == h { continue; }
-        let mut s2 = st.clone(); s2.s.hand[h].sub(g, 1); s2.s.hand[h].add(k, 1); s2.s.hand[q].add(g, 1); s2.s.bank.sub(k, 1); s2.unknown[q] = s2.unknown[q].saturating_sub(1);
-        let a = run(t, &s2, &bc, sc(40_000, scale), seed, false); games += a.n;
-        tr.push((format!("give {} get {} with {}", RES[g], RES[k], st.names[q]), a.p(h) - ref_win));
-    } } }
+    let mut opts: Vec<(usize, usize, usize)> = vec![];
+    for g in 0..5 { for k in 0..5 { for q in 0..np { if st.s.hand[h].get(g) > 0 && k != g && q != h && (st.unknown[q] > 0 || st.s.hand[q].get(k) > 0) { opts.push((g, k, q)); } } } }
+    let accs = race(t, h, sc(40_000, scale), seed, 4, opts.len(), &|i, n, s| {
+        let (g, k, q) = opts[i];
+        let mut s2 = st.clone();
+        s2.s.hand[h].sub(g, 1); s2.s.hand[h].add(k, 1); s2.s.hand[q].add(g, 1);
+        if s2.unknown[q] > 0 { s2.s.bank.sub(k, 1); s2.unknown[q] -= 1; } else { s2.s.hand[q].sub(k, 1); }
+        run(t, &s2, &bc, n, s, false)
+    });
+    for (&(g, k, q), a) in opts.iter().zip(accs) { games += a.n; tr.push((format!("give {} get {} with {}", RES[g], RES[k], st.names[q]), a.p(h) - ref_win)); }
     tr.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     let _ = write!(j, "],\"trades\":[");
     for (i, (n, v)) in tr.iter().enumerate() { if i < 6 || i + 2 >= tr.len() { out!("{:+.2}  {}", 100.0 * v, n); } let _ = write!(j, "{}{{\"trade\":\"{}\",\"delta\":{v:.5}}}", if i > 0 { "," } else { "" }, esc(n)); }

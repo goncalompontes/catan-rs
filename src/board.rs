@@ -20,6 +20,11 @@ pub struct Topo {
     pub edge_nbr: [u128; NN],
     pub node_xy: [(i32, i32); NN],
     pub hex_xy: [(i32, i32); NH],
+    pub hex_mask: [u64; NH],
+    pub edge_mask: [u64; NE],
+    /// adjacency padded to three entries; the filler points back at the corner itself
+    pub pad_adj: [[u8; 3]; NN],
+    pub pad_edge: [[u8; 3]; NN],
 }
 
 pub const CORNERS: [&str; 6] = ["E", "SE", "SW", "W", "NW", "NE"];
@@ -31,6 +36,7 @@ impl Topo {
             hex_nodes: [[NONE; 6]; NH], hex_edges: [[NONE; 6]; NH], node_hex: [[NONE; 3]; NN],
             node_adj: [[NONE; 3]; NN], node_edge: [[NONE; 3]; NN], node_deg: [0; NN], nbr: [0; NN],
             edge_nodes: [[NONE; 2]; NE], edge_nbr: [0; NN], node_xy: [(0, 0); NN], hex_xy: [(0, 0); NH],
+            hex_mask: [0; NH], edge_mask: [0; NE], pad_adj: [[0; 3]; NN], pad_edge: [[0; 3]; NN],
         };
         let cols = [(3, 2), (4, 1), (5, 0), (4, 1), (3, 2)];
         let mut nodes: Vec<(i32, i32)> = vec![];
@@ -71,6 +77,9 @@ impl Topo {
                 t.edge_nbr[x as usize] |= 1 << i;
             }
         }
+        for h in 0..NH { for &n in &t.hex_nodes[h] { t.hex_mask[h] |= 1 << n; } }
+        for e in 0..NE { t.edge_mask[e] = 1 << t.edge_nodes[e][0] | 1 << t.edge_nodes[e][1]; }
+        for n in 0..NN { for k in 0..3 { let ok = t.node_adj[n][k] != NONE; t.pad_adj[n][k] = if ok { t.node_adj[n][k] } else { n as u8 }; t.pad_edge[n][k] = if ok { t.node_edge[n][k] } else { 0 }; } }
         t
     }
 }
@@ -86,6 +95,9 @@ pub struct Board {
     pub node_prod: [[f32; 5]; NN],
     pub node_pips: [u8; NN],
     pub node_cnt: [[u8; 5]; NN],
+    pub node_cards: [crate::simd::Cards; NN],
+    /// pips per resource for every corner, one array per resource for vector code
+    pub cnt_soa: [[f32; 56]; 5],
 }
 
 impl Board {
@@ -110,10 +122,12 @@ impl Board {
                     self.node_cnt[n][self.res[h as usize] as usize] += p;
                 }
             }
+            self.node_cards[n] = crate::simd::Cards::new(self.node_cnt[n]);
+            for i in 0..5 { self.cnt_soa[i][n] = self.node_cnt[n][i] as f32; }
         }
     }
     pub fn empty() -> Board {
-        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN] }
+        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN], node_cards: [crate::simd::Cards(0); NN], cnt_soa: [[0.0; 56]; 5] }
     }
     pub fn node_name(&self, t: &Topo, n: usize) -> String {
         let l = ["wood", "brick", "sheep", "wheat", "ore", "desert"];

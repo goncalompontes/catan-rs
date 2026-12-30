@@ -6,6 +6,10 @@ edition = "2021"
 [dependencies]
 rayon = "1"
 
+[features]
+# use the plain-Rust kernels even where AVX2 exists (for testing)
+portable = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"

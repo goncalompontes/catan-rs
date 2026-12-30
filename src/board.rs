@@ -85,6 +85,7 @@ pub struct Board {
     /// expected cards per roll
     pub node_prod: [[f32; 5]; NN],
     pub node_pips: [u8; NN],
+    pub node_cnt: [[u8; 5]; NN],
 }
 
 impl Board {
@@ -100,17 +101,19 @@ impl Board {
         for n in 0..NN {
             self.node_prod[n] = [0.0; 5];
             self.node_pips[n] = 0;
+            self.node_cnt[n] = [0; 5];
             for &h in &t.node_hex[n] {
                 if h != NONE && self.res[h as usize] < 5 {
                     let p = PIPS[self.num[h as usize] as usize];
                     self.node_prod[n][self.res[h as usize] as usize] += p as f32 / 36.0;
                     self.node_pips[n] += p;
+                    self.node_cnt[n][self.res[h as usize] as usize] += p;
                 }
             }
         }
     }
     pub fn empty() -> Board {
-        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN] }
+        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN] }
     }
     pub fn node_name(&self, t: &Topo, n: usize) -> String {
         let l = ["wood", "brick", "sheep", "wheat", "ore", "desert"];

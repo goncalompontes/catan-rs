@@ -58,8 +58,6 @@ fn run(t: &Topo, st: &Setup, c: &Cfg, n: u64, seed: u64, detail: bool) -> Acc {
 fn play(t: &Topo, st: &Setup, c: &Cfg, base: &State, g: u64, detail: bool, a: &mut Acc, check: bool) -> i32 {
     let mut m = Sim::new(t, &st.b, c.rules, c.style, *base, g, st.hero, &c.plan);
     let mut r = Rng::new(g, 3);
-    let n = m.s.deck_n as usize;
-    for i in (1..n).rev() { let k = r.below(i as u32 + 1) as usize; m.s.deck.swap(i, k); }
     deal_unknown(st, &mut m.s, &base.rate, &mut r);
     let np = m.s.np as usize;
     let mut p = st.first;
@@ -467,9 +465,27 @@ fn main() {
             let a = (0..n).into_par_iter().fold(Acc::new, |mut a, i| { let mut st = random_setup(&t, i, 2 + (i % 3) as usize); st.rules.distance = i % 5 != 0; st.hero = 9; let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] }; play(&t, &st, &c, &st.s, i, true, &mut a, true); a }).reduce(Acc::new, Acc::add);
             let mut r = Rng::new(1, 1); let mut d = [0u64; 13]; for _ in 0..36_000_000 { d[r.dice()] += 1; }
             for k in 2..13 { let e = (6 - (7i32 - k as i32).abs()) as f64 * 1e6; assert!((d[k] as f64 - e).abs() < 6.0 * e.sqrt(), "dice {k}"); }
-            println!("ok: {} random games checked after every turn, {} unfinished, median {} rounds, {:.1}s", a.n, a.none, a.median_len() + 1, tm.elapsed().as_secs_f64());
+            let hash = a.win.iter().chain(&a.len).chain(&a.vp).chain(a.gained.iter().flatten()).chain(a.src.iter().flatten()).chain([&a.trades]).fold(0xcbf29ce484222325u64, |h, x| (h ^ x).wrapping_mul(0x100000001b3));
+            println!("ok: {} random games checked after every turn, {} unfinished, median {} rounds, fingerprint {hash:016x}, {:.1}s", a.n, a.none, a.median_len() + 1, tm.elapsed().as_secs_f64());
         }
-        Some("bench") => { let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap()); let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] }; let n = opt("--games").map_or(400_000, |x| x.parse().unwrap()); let tm = Instant::now(); let r = run(&t, &st, &c, n, 1, false); let e = tm.elapsed().as_secs_f64(); println!("{:.0} games/s on {} threads ({:.1} rounds median) wins {:?}", r.n as f64 / e, rayon::current_num_threads(), r.median_len() + 1, r.win); }
+        Some("bench") => {
+            // Best of several passes, one thread and all threads, plus a fingerprint of every game's outcome.
+            let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
+            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+            let n: u64 = opt("--games").map_or(100_000, |x| x.parse().unwrap());
+            let reps = opt("--reps").map_or(5, |x| x.parse().unwrap());
+            for th in [1, std::thread::available_parallelism().map_or(1, |x| x.get())] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(th).build().unwrap();
+                let (mut best, mut hash) = (f64::MAX, 0u64);
+                for _ in 0..reps {
+                    let tm = Instant::now();
+                    let r = pool.install(|| run(&t, &st, &c, n, 1, false));
+                    best = best.min(tm.elapsed().as_secs_f64() / r.n as f64);
+                    hash = r.win.iter().chain(&r.len).chain(&r.vp).fold(0xcbf29ce484222325, |h, x| (h ^ x).wrapping_mul(0x100000001b3));
+                }
+                println!("{th} thread(s): {:7.0} games/s, {:6.2} us per game, fingerprint {hash:016x}", 1.0 / best, best * 1e6 * th as f64);
+            }
+        }
         Some("tune") => tune(&t, opt("--iters").map_or(20, |x| x.parse().unwrap())),
         _ => eprintln!("catan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | tune [--iters N]"),
     }

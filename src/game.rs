@@ -56,7 +56,7 @@ pub struct State {
 }
 
 #[derive(Clone, Copy)]
-struct Reach { n: u8, node: [u8; 40], dist: [u8; 40], first: [u8; 40] }
+struct Reach { n: u8, node: [u8; 54], dist: [u8; 54], first: [u8; 54] }
 
 #[derive(Clone, Copy)]
 struct Target { goal: Goal, dist: u8, edge: u8, cost: [u8; 5], score: f32 }
@@ -69,6 +69,7 @@ pub struct Sim<'a> {
     pub s: State,
     pub dice: Rng,
     pub rng: Rng,
+    pub deck: Rng,
     /// scripted goals for one player, followed in order, then free play
     pub hero: usize,
     pub plan: &'a [Goal],
@@ -142,8 +143,8 @@ pub fn eta(hand: &[u8; 5], need: &[u8; 5], rate: &[f32; 5], inv: &[f32; 5]) -> f
 
 impl<'a> Sim<'a> {
     pub fn new(t: &'a Topo, b: &'a Board, rules: Rules, style: [Style; 4], s: State, seed: u64, hero: usize, plan: &'a [Goal]) -> Sim<'a> {
-        Sim { t, b, rules, style, s, dice: Rng::new(seed, 1), rng: Rng::new(seed, 2), hero, plan, plan_i: 0,
-            reach: [Reach { n: 0, node: [0; 40], dist: [0; 40], first: [0; 40] }; 4], dirty: [true; 4],
+        Sim { t, b, rules, style, s, dice: Rng::new(seed, 1), rng: Rng::new(seed, 2), deck: Rng::new(seed, 4), hero, plan, plan_i: 0,
+            reach: [Reach { n: 0, node: [0; 54], dist: [0; 54], first: [0; 54] }; 4], dirty: [true; 4],
             plan_done: [NONE; 12], round: 0, gained: [[0; 5]; 4], trades: 0 }
     }
 
@@ -161,13 +162,14 @@ impl<'a> Sim<'a> {
     // ---------- bookkeeping ----------
     pub fn refresh(&mut self, p: usize) {
         let s = &mut self.s;
-        let mut r = [0f32; 5];
+        let mut pips = [0u8; 5];
+        let mut blk = [0u8; 5];
         let mut ratio = [4u8; 5];
-        for (set, m) in [(s.sett[p], 1f32), (s.city[p], 2f32)] {
+        for (set, m) in [(s.sett[p], 1u8), (s.city[p], 2u8)] {
             let mut x = set;
             while x != 0 {
                 let n = x.trailing_zeros() as usize; x &= x - 1;
-                for i in 0..5 { r[i] += self.b.node_prod[n][i] * m; }
+                for i in 0..5 { pips[i] += self.b.node_cnt[n][i] * m; }
                 match self.b.port[n] {
                     0 => {}
                     6 => for q in ratio.iter_mut() { *q = (*q).min(3) },
@@ -177,13 +179,11 @@ impl<'a> Sim<'a> {
         }
         let h = s.robber as usize;
         if self.b.res[h] < 5 {
-            let c = PIPS[self.b.num[h] as usize] as f32 / 36.0;
-            let mut m = 0.0;
-            for &n in &self.t.hex_nodes[h] { if s.sett[p] >> n & 1 == 1 { m += 1.0 } else if s.city[p] >> n & 1 == 1 { m += 2.0 } }
-            r[self.b.res[h] as usize] -= 0.6 * c * m;
+            for &n in &self.t.hex_nodes[h] { blk[self.b.res[h] as usize] += PIPS[self.b.num[h] as usize] * ((s.sett[p] >> n & 1) as u8 + 2 * (s.city[p] >> n & 1) as u8); }
         }
-        let np = s.np as f32;
-        for q in r.iter_mut() { *q *= np; }
+        let k = s.np as f32 / 36.0;
+        let mut r = [0f32; 5];
+        for i in 0..5 { r[i] = (pips[i] as f32 - 0.6 * blk[i] as f32) * k; }
         s.rate[p] = r;
         s.ratio[p] = ratio;
     }
@@ -284,28 +284,24 @@ impl<'a> Sim<'a> {
         let mut e = s.roads[p];
         while e != 0 { let i = e.trailing_zeros() as usize; e &= e - 1; let [a, b] = self.t.edge_nodes[i]; src |= 1 << a | 1 << b; }
         let mut seen = src;
-        let mut q = [0u8; 54];
         let mut first = [NONE; 54];
-        let mut dist = [0u8; 54];
-        let (mut head, mut tail) = (0, 0);
-        let mut x = src;
-        while x != 0 { let n = x.trailing_zeros(); x &= x - 1; q[tail] = n as u8; tail += 1; }
-        let mut r = Reach { n: 0, node: [0; 40], dist: [0; 40], first: [0; 40] };
-        while head < tail {
-            let n = q[head] as usize; head += 1;
-            if s.blocked >> n & 1 == 0 && r.n < 40 {
-                let k = r.n as usize;
-                r.node[k] = n as u8; r.dist[k] = dist[n]; r.first[k] = first[n]; r.n += 1;
+        let mut r = Reach { n: 0, node: [0; 54], dist: [0; 54], first: [0; 54] };
+        let mut level = src;
+        for d in 0..5u8 {
+            let mut next = 0u64;
+            let mut x = level;
+            while x != 0 {
+                let n = x.trailing_zeros() as usize; x &= x - 1;
+                if s.blocked >> n & 1 == 0 { let k = r.n as usize; r.node[k] = n as u8; r.dist[k] = d; r.first[k] = first[n]; r.n += 1; }
+                if enemy >> n & 1 == 1 || d >= 4 { continue; }
+                for k in 0..self.t.node_deg[n] as usize {
+                    let (m, e) = (self.t.node_adj[n][k] as usize, self.t.node_edge[n][k]);
+                    if seen >> m & 1 == 1 || s.all_roads >> e & 1 == 1 { continue; }
+                    seen |= 1 << m; next |= 1 << m;
+                    first[m] = if d == 0 { e } else { first[n] };
+                }
             }
-            if enemy >> n & 1 == 1 || dist[n] >= 4 { continue; }
-            for k in 0..self.t.node_deg[n] as usize {
-                let (m, e) = (self.t.node_adj[n][k] as usize, self.t.node_edge[n][k]);
-                if seen >> m & 1 == 1 || s.all_roads >> e & 1 == 1 { continue; }
-                seen |= 1 << m;
-                dist[m] = dist[n] + 1;
-                first[m] = if dist[n] == 0 { e } else { first[n] };
-                q[tail] = m as u8; tail += 1;
-            }
+            level = next;
         }
         self.reach[p] = r;
     }
@@ -391,11 +387,10 @@ impl<'a> Sim<'a> {
 
     #[inline(always)]
     fn prod_value(&self, p: usize, n: usize, st: &Style) -> f32 {
-        const RW: [f32; 5] = [1.0, 1.0, 0.8, 1.15, 1.15];
+        const RW: [f32; 5] = [1.0 / 36.0, 1.0 / 36.0, 0.8 / 36.0, 1.15 / 36.0, 1.15 / 36.0];
         let r = &self.s.rate[p];
-        let q = &self.b.node_prod[n];
         let mut v = 0.0;
-        for i in 0..5 { v += q[i] * RW[i] * (1.0 + st.divers * 0.3 / (0.3 + r[i])); }
+        for i in 0..5 { let w = RW[i] * (1.0 + st.divers * 0.3 / (0.3 + r[i])); v += self.b.node_cnt[n][i] as f32 * w; }
         v
     }
 
@@ -424,30 +419,33 @@ impl<'a> Sim<'a> {
         // cities
         if s.city[p].count_ones() < 4 && s.sett[p] != 0 {
             let e = eta(&hand, &CITY, &rate, &inv);
-            let w = winmul(1);
+            let (mut bv, mut bn) = (-1f32, 0);
             let mut x = s.sett[p];
-            while x != 0 {
-                let n = x.trailing_zeros() as usize; x &= x - 1;
-                let v = st.city * (1.0 + st.prod * horizon * self.prod_value(p, n, &st)) * w;
-                consider(Target { goal: Goal::City(n as u8), dist: 0, edge: NONE, cost: CITY, score: v / (e + st.t0) }, &mut best);
-            }
+            while x != 0 { let n = x.trailing_zeros() as usize; x &= x - 1; let v = self.prod_value(p, n, &st); if v > bv { bv = v; bn = n; } }
+            let v = st.city * (1.0 + st.prod * horizon * bv) * winmul(1);
+            consider(Target { goal: Goal::City(bn as u8), dist: 0, edge: NONE, cost: CITY, score: v / (e + st.t0) }, &mut best);
         }
-        // settlements
+        // settlements: best corner at each road distance, then compare distances
         if s.sett[p].count_ones() < 5 {
             let r = &self.reach[p];
             let nr = s.roads[p].count_ones() as u8;
-            let mut et = [-1f32; 5];
-            for k in 0..r.n as usize {
-                let d = r.dist[k];
-                if d > 3 || nr + d > 15 { continue; }
+            let hp = st.prod * horizon;
+            for d in 0..4u8 {
+                if nr + d > 15 { continue; }
+                let (mut bv, mut bk) = (-1f32, 99);
+                for k in 0..r.n as usize {
+                    if r.dist[k] != d { continue; }
+                    let n = r.node[k] as usize;
+                    let port = match self.b.port[n] { 0 => 0.0, 6 => if s.ratio[p][0] == 4 { st.port * 0.6 } else { 0.0 }, q => if s.ratio[p][q as usize - 1] > 2 { st.port * (0.3 + rate[q as usize - 1]) } else { 0.0 } };
+                    let v = hp * self.prod_value(p, n, &st) + port;
+                    if v > bv { bv = v; bk = k; }
+                }
+                if bk == 99 { continue; }
                 let mut c = SETTLE; c[0] += d; c[1] += d;
-                if et[d as usize] < 0.0 { et[d as usize] = eta(&hand, &c, &rate, &inv); }
-                let e = et[d as usize];
-                let n = r.node[k] as usize;
-                let port = match self.b.port[n] { 0 => 0.0, 6 => if s.ratio[p][0] == 4 { st.port * 0.6 } else { 0.0 }, q => if s.ratio[p][q as usize - 1] > 2 { st.port * (0.3 + rate[q as usize - 1]) } else { 0.0 } };
+                let e = eta(&hand, &c, &rate, &inv);
                 let risk = 1.0 - 0.12 * d as f32;
-                let v = st.settle * (1.0 + st.prod * horizon * self.prod_value(p, n, &st) + port) * winmul(1) * risk;
-                consider(Target { goal: Goal::Settle(n as u8), dist: d, edge: r.first[k], cost: c, score: v / (e + st.t0) }, &mut best);
+                let v = st.settle * (1.0 + bv) * winmul(1) * risk;
+                consider(Target { goal: Goal::Settle(r.node[bk]), dist: d, edge: r.first[bk], cost: c, score: v / (e + st.t0) }, &mut best);
             }
         }
         // development card
@@ -480,12 +478,11 @@ impl<'a> Sim<'a> {
             let pip = PIPS[self.b.num[h] as usize] as f32;
             let mut v = 0.0;
             let mut touch = 0u8;
-            for &n in &self.t.hex_nodes[h] {
-                if self.s.occ >> n & 1 == 0 { continue; }
-                for q in 0..np {
-                    let m = (self.s.sett[q] >> n & 1) as f32 + 2.0 * (self.s.city[q] >> n & 1) as f32;
-                    if m > 0.0 { if q == p { v -= 60.0 * m * pip.max(0.5); } else { v += m * pip * thr[q]; touch |= 1 << q; } }
-                }
+            for q in 0..np {
+                let mut m = 0;
+                for &n in &self.t.hex_nodes[h] { m += (self.s.sett[q] >> n & 1) + 2 * (self.s.city[q] >> n & 1); }
+                if m == 0 { continue; }
+                if q == p { v -= 60.0 * m as f32 * pip.max(0.5); } else { v += m as f32 * pip * thr[q]; touch |= 1 << q; }
             }
             let (mut vv, mut vq) = (0.0, NONE);
             for q in 0..np {
@@ -627,7 +624,9 @@ impl<'a> Sim<'a> {
             },
             Goal::Army | Goal::Dev => if has(&h, &DEV) && self.s.deck_n > 0 {
                 self.pay(p, &DEV);
+                let k = self.deck.below(self.s.deck_n as u32) as usize;
                 self.s.deck_n -= 1;
+                self.s.deck.swap(k, self.s.deck_n as usize);
                 let c = self.s.deck[self.s.deck_n as usize] as usize;
                 self.s.dev[p][c] += 1;
                 self.s.fresh[c] += 1;

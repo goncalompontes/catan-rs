@@ -167,7 +167,9 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     let (mut se, mut ci, mut ro): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) = (vec![], vec![], vec![]);
     let mut hand = [[0u8; 5]; 4]; let mut unknown = [0u8; 4]; let mut knights = [0u8; 4]; let mut dev = [[0u8; 5]; 4]; let mut unknown_dev = [0u8; 4];
     let mut robber = NONE; let mut road_own = NONE; let mut played = [0u8; 5];
-    for line in txt.lines() {
+    // lines may come in any order, but names have to be known first
+    let (names_first, rest): (Vec<&str>, Vec<&str>) = txt.lines().partition(|l| l.trim_start().starts_with("players"));
+    for line in names_first.into_iter().chain(rest) {
         let line = line.split('#').next().unwrap().trim(); if line.is_empty() { continue; }
         let w: Vec<&str> = line.split_whitespace().collect();
         let who = |n: &Vec<String>| n.iter().position(|x| x == w[1]).unwrap_or_else(|| quit(format!("unknown player {} in: {line}", w[1])));

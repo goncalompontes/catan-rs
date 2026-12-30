@@ -25,7 +25,7 @@ g=100*(st.median(x[0][0]/x[1][0] for x in p)-1)
 same=p[0][0][1]==p[0][1][1]
 try: i0,i1=ir(B),ir(N); irs=f"{i0/1000:6.1f} -> {i1/1000:6.1f}k instr"
 except Exception: irs="instr n/a"
-keep=sys.argv[2]=="keep" and (same or os.environ.get("NEWREF"))
+keep=sys.argv[2]=="keep" and g>0 and (same or os.environ.get("NEWREF"))
 line=f"{a/1000:6.2f} -> {b/1000:6.2f} us/game {g:+6.1f}%  {irs}  {'same results' if same else 'RESULTS CHANGED'}  {'KEPT' if keep else '-   '}  {sys.argv[1]}"
 print(line); open("bench.log","a").write(line+"\n")
 if keep: shutil.copy(N,B)

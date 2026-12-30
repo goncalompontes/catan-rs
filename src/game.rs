@@ -764,6 +764,12 @@ impl<'a> Sim<'a> {
         let ratio = self.d[p].ratio;
         // nothing to sell: by far the most common case
         if !self.s.hand[p].any_ge(Cards(cost.0 + ratio.0)) { return false; }
+        // count the sales our surplus allows; too few (or nothing missing) means no deal
+        let (miss, spare) = (cost.minus(self.s.hand[p]).total(), self.s.hand[p].minus(cost));
+        const DIV: [[u8; 32]; 5] = { let mut d = [[0; 32]; 5]; let mut r = 2; while r < 5 { let mut n = 0; while n < 32 { d[r][n] = (n / r) as u8; n += 1; } r += 1; } d };
+        let mut sales = 0;
+        for i in 0..5 { sales += DIV[ratio.get(i) as usize % 5][spare.get(i) as usize % 32] as u32; }
+        if miss == 0 || (!partial && sales < miss) { return false; }
         let mut h = self.s.hand[p];
         let mut bank = self.s.bank;
         let mut done = false;

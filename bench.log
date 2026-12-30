@@ -14,3 +14,7 @@
  14.81 ->  14.58 us/game   +0.1%   108.5 ->  106.7k instr  same results  KEPT  loops over players with a fixed length (const generics)
  14.75 ->  14.09 us/game   +9.0%   106.7 ->  108.4k instr  same results  KEPT  player trades: fewer branches
  14.19 ->  13.28 us/game   +7.0%   108.4 ->   97.3k instr  same results  KEPT  road length: bit-parallel walk for trees, memo per corner
+ 13.23 ->  14.05 us/game   -5.7%    97.3 ->  101.7k instr  same results  KEPT  best sites: vector masks instead of bit loops
+ 14.00 ->  13.89 us/game   +0.9%   101.7 ->  101.9k instr  same results  KEPT  bank trades: test feasibility up front
+ 13.89 ->  14.33 us/game   -2.4%   101.9 ->  104.6k instr  same results  -     estimates: always do 3 Newton steps before testing
+ 14.01 ->  13.24 us/game   +5.6%   101.9 ->   97.4k instr  same results  KEPT  revert vector sites

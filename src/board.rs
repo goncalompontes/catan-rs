@@ -102,6 +102,7 @@ pub struct Board {
     /// expected cards per roll
     pub node_prod: [[f32; 5]; NN],
     pub node_pips: [u8; NN],
+    pub pip_f: [f32; 24],
     pub node_cnt: [[u8; 5]; NN],
     pub node_cards: [crate::simd::Cards; NN],
     /// pips per resource for every corner, one array per resource for vector code
@@ -111,6 +112,7 @@ pub struct Board {
 impl Board {
     pub fn finish(&mut self, t: &Topo) {
         self.by_roll = [[NONE; 4]; 13];
+        for h in 0..NH { self.pip_f[h] = PIPS[self.num[h] as usize] as f32; }
         for h in 0..NH {
             if self.res[h] < 5 {
                 let r = &mut self.by_roll[self.num[h] as usize];
@@ -135,7 +137,7 @@ impl Board {
         }
     }
     pub fn empty() -> Board {
-        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN], node_cards: [crate::simd::Cards(0); NN], cnt_soa: [[0.0; 64]; 5] }
+        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], pip_f: [0.0; 24], node_cnt: [[0; 5]; NN], node_cards: [crate::simd::Cards(0); NN], cnt_soa: [[0.0; 64]; 5] }
     }
     pub fn node_name(&self, t: &Topo, n: usize) -> String {
         let l = ["wood", "brick", "sheep", "wheat", "ore", "desert"];

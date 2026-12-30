@@ -461,7 +461,7 @@ fn main() {
     match a.get(1).map(|s| s.as_str()) {
         Some("analyze") => { let st = parse(&t, &std::fs::read_to_string(&a[2]).expect("board file")); analyze(&t, &st, if a.iter().any(|x| x == "--quick") { 0.2 } else { opt("--scale").map_or(1.0, |x| x.parse().unwrap()) }, opt("--json").as_deref()); }
         Some("selftest") => {
-            let n: u64 = 20000; let tm = Instant::now();
+            let n: u64 = opt("--games").map_or(20000, |x| x.parse().unwrap()); let tm = Instant::now();
             let a = (0..n).into_par_iter().fold(Acc::new, |mut a, i| { let mut st = random_setup(&t, i, 2 + (i % 3) as usize); st.rules.distance = i % 5 != 0; st.hero = 9; let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] }; play(&t, &st, &c, &st.s, i, true, &mut a, true); a }).reduce(Acc::new, Acc::add);
             let mut r = Rng::new(1, 1); let mut d = [0u64; 13]; for _ in 0..36_000_000 { d[r.dice()] += 1; }
             for k in 2..13 { let e = (6 - (7i32 - k as i32).abs()) as f64 * 1e6; assert!((d[k] as f64 - e).abs() < 6.0 * e.sqrt(), "dice {k}"); }

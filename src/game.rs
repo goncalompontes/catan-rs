@@ -636,8 +636,8 @@ impl<'a> Sim<'a> {
         false
     }
 
-    fn play_dev(&mut self, p: usize, t: &Target) {
-        if self.s.dev_used { return; }
+    fn play_dev(&mut self, p: usize, t: &Target) -> bool {
+        if self.s.dev_used { return false; }
         let ready = |s: &State, c: usize| s.dev[p][c] > s.fresh[c];
         if ready(&self.s, RB) && self.s.roads[p].count_ones() <= 13 && (t.dist > 0 || self.road_need(p) <= 2) {
             self.s.dev[p][RB] -= 1; self.s.dev_used = true;
@@ -651,7 +651,7 @@ impl<'a> Sim<'a> {
                 if e == NONE { e = self.best_extension(p); }
                 if e != NONE { self.put_road(p, e as usize); }
             }
-            return;
+            return true;
         }
         let h = self.s.hand[p];
         let miss: u32 = (0..5).map(|i| t.cost[i].saturating_sub(h[i]) as u32).sum();
@@ -660,7 +660,7 @@ impl<'a> Sim<'a> {
             let mut k = 2;
             for i in 0..5 { while k > 0 && self.s.hand[p][i] < t.cost[i] && self.s.bank[i] > 0 { self.s.hand[p][i] += 1; self.s.bank[i] -= 1; k -= 1; } }
             for i in [4, 3, 0, 1, 2] { if k > 0 && self.s.bank[i] > 0 { self.s.hand[p][i] += 1; self.s.bank[i] -= 1; k -= 1; } }
-            return;
+            return true;
         }
         if ready(&self.s, MONO) && miss > 0 {
             let np = self.s.np as usize;
@@ -669,8 +669,10 @@ impl<'a> Sim<'a> {
             if bi < 9 {
                 self.s.dev[p][MONO] -= 1; self.s.dev_used = true;
                 for q in 0..np { if q != p { let c = self.s.hand[q][bi]; self.s.hand[q][bi] = 0; self.s.hand[p][bi] += c; } }
+                return true;
             }
         }
+        false
     }
 
     /// One full turn. `rolled` = the dice were already thrown this turn.
@@ -696,8 +698,7 @@ impl<'a> Sim<'a> {
             let Some(mut t) = self.choose(p, skip) else { break };
             if p == self.hero { for k in before..self.plan_i { self.plan_done[k.min(11)] = self.round; } }
             self.s.want[p] = t.cost;
-            self.play_dev(p, &t);
-            if self.won(p) { return true; }
+            if self.play_dev(p, &t) { if self.won(p) { return true; } continue; }
             if self.act(p, &t) { if self.won(p) { return true; } continue; }
             // road goal that cannot be extended any more
             if t.goal == Goal::Road && has(&self.s.hand[p], &ROAD) { if p == self.hero && self.plan_i < self.plan.len() { self.plan_i += 1; } skip |= 2; continue; }

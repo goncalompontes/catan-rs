@@ -1,6 +1,10 @@
 //! Fixed 19-hex topology plus the parts of a position that never change during a game.
-pub const NN: usize = 54;
-pub const NE: usize = 72;
+/// Corner ids follow the board's six vertical zigzag lines: id = line * 11 + height - 2.
+/// Neighbours are therefore always id +- 1 (same line) and id +- 11 (next line), which lets
+/// plain shifts walk the whole board at once. 54 of the 62 ids are real corners.
+pub const NN: usize = 62;
+/// Side ids: `i` joins corners i and i+1, `64 + i` joins corners i and i+11.
+pub const NE: usize = 128;
 pub const NH: usize = 19;
 pub const NONE: u8 = 255;
 pub const RES: [&str; 5] = ["wood", "brick", "sheep", "wheat", "ore"];
@@ -20,6 +24,8 @@ pub struct Topo {
     pub edge_nbr: [u128; NN],
     pub node_xy: [(i32, i32); NN],
     pub hex_xy: [(i32, i32); NH],
+    pub valid: u64,
+    pub all_edges: u128,
     pub hex_mask: [u64; NH],
     pub edge_mask: [u64; NE],
     /// adjacency padded to three entries; the filler points back at the corner itself
@@ -36,11 +42,9 @@ impl Topo {
             hex_nodes: [[NONE; 6]; NH], hex_edges: [[NONE; 6]; NH], node_hex: [[NONE; 3]; NN],
             node_adj: [[NONE; 3]; NN], node_edge: [[NONE; 3]; NN], node_deg: [0; NN], nbr: [0; NN],
             edge_nodes: [[NONE; 2]; NE], edge_nbr: [0; NN], node_xy: [(0, 0); NN], hex_xy: [(0, 0); NH],
-            hex_mask: [0; NH], edge_mask: [0; NE], pad_adj: [[0; 3]; NN], pad_edge: [[0; 3]; NN],
+            valid: 0, all_edges: 0, hex_mask: [0; NH], edge_mask: [0; NE], pad_adj: [[0; 3]; NN], pad_edge: [[0; 3]; NN],
         };
         let cols = [(3, 2), (4, 1), (5, 0), (4, 1), (3, 2)];
-        let mut nodes: Vec<(i32, i32)> = vec![];
-        let mut edges: Vec<(u8, u8)> = vec![];
         let mut h = 0;
         for (c, &(n, y0)) in cols.iter().enumerate() {
             for r in 0..n {
@@ -49,7 +53,9 @@ impl Topo {
                 let off = [(2, 0), (1, 1), (-1, 1), (-2, 0), (-1, -1), (1, -1)];
                 for (k, o) in off.iter().enumerate() {
                     let p = (cx + o.0, cy + o.1);
-                    let id = nodes.iter().position(|q| *q == p).unwrap_or_else(|| { nodes.push(p); nodes.len() - 1 });
+                    let id = ((p.0 + 2) / 3 * 11 + p.1 + 1 - 2) as usize;
+                    t.node_xy[id] = p;
+                    t.valid |= 1 << id;
                     t.hex_nodes[h][k] = id as u8;
                     let s = t.node_hex[id].iter().position(|x| *x == NONE).unwrap();
                     t.node_hex[id][s] = h as u8;
@@ -57,17 +63,19 @@ impl Topo {
                 // side k joins corners: N(4,5) NE(5,0) SE(0,1) S(1,2) SW(2,3) NW(3,4)
                 for (k, (a, b)) in [(4, 5), (5, 0), (0, 1), (1, 2), (2, 3), (3, 4)].iter().enumerate() {
                     let (a, b) = (t.hex_nodes[h][*a], t.hex_nodes[h][*b]);
-                    let e = (a.min(b), a.max(b));
-                    let id = edges.iter().position(|q| *q == e).unwrap_or_else(|| { edges.push(e); edges.len() - 1 });
+                    let (a, b) = (a.min(b), a.max(b));
+                    let id = if b == a + 1 { a as usize } else { assert_eq!(b, a + 11); 64 + a as usize };
+                    t.edge_nodes[id] = [a, b];
+                    t.all_edges |= 1 << id;
                     t.hex_edges[h][k] = id as u8;
                 }
                 h += 1;
             }
         }
-        assert!(nodes.len() == NN && edges.len() == NE);
-        for (i, p) in nodes.iter().enumerate() { t.node_xy[i] = *p; }
-        for (i, &(a, b)) in edges.iter().enumerate() {
-            t.edge_nodes[i] = [a, b];
+        assert!(t.valid.count_ones() == 54 && t.all_edges.count_ones() == 72);
+        for i in 0..NE {
+            let [a, b] = t.edge_nodes[i];
+            if a == NONE { continue; }
             for (x, y) in [(a, b), (b, a)] {
                 let d = t.node_deg[x as usize] as usize;
                 t.node_adj[x as usize][d] = y;
@@ -78,7 +86,7 @@ impl Topo {
             }
         }
         for h in 0..NH { for &n in &t.hex_nodes[h] { t.hex_mask[h] |= 1 << n; } }
-        for e in 0..NE { t.edge_mask[e] = 1 << t.edge_nodes[e][0] | 1 << t.edge_nodes[e][1]; }
+        for e in 0..NE { if t.edge_nodes[e][0] != NONE { t.edge_mask[e] = 1 << t.edge_nodes[e][0] | 1 << t.edge_nodes[e][1]; } }
         for n in 0..NN { for k in 0..3 { let ok = t.node_adj[n][k] != NONE; t.pad_adj[n][k] = if ok { t.node_adj[n][k] } else { n as u8 }; t.pad_edge[n][k] = if ok { t.node_edge[n][k] } else { 0 }; } }
         t
     }
@@ -97,7 +105,7 @@ pub struct Board {
     pub node_cnt: [[u8; 5]; NN],
     pub node_cards: [crate::simd::Cards; NN],
     /// pips per resource for every corner, one array per resource for vector code
-    pub cnt_soa: [[f32; 56]; 5],
+    pub cnt_soa: [[f32; 64]; 5],
 }
 
 impl Board {
@@ -127,7 +135,7 @@ impl Board {
         }
     }
     pub fn empty() -> Board {
-        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN], node_cards: [crate::simd::Cards(0); NN], cnt_soa: [[0.0; 56]; 5] }
+        Board { res: [5; NH], num: [0; NH], port: [0; NN], by_roll: [[NONE; 4]; 13], node_prod: [[0.0; 5]; NN], node_pips: [0; NN], node_cnt: [[0; 5]; NN], node_cards: [crate::simd::Cards(0); NN], cnt_soa: [[0.0; 64]; 5] }
     }
     pub fn node_name(&self, t: &Topo, n: usize) -> String {
         let l = ["wood", "brick", "sheep", "wheat", "ore", "desert"];

@@ -1,0 +1,6 @@
+ 18.73 ->  18.58 us/game   +0.3%   160.7 ->  160.7k instr  same results  -     noise check: same binary twice
+ 19.43 ->  19.46 us/game   +0.0%   160.7 ->  160.7k instr  same results  -     noise check again
+ 19.37 ->  18.79 us/game   +2.5%   160.7 ->    0.0k instr  same results  -     compiler: native (AVX-512) instead of AVX2
+ 19.48 ->  20.02 us/game   -2.8%   160.7 ->  167.2k instr  same results  -     compiler: fat LTO
+ 19.46 ->  19.16 us/game   +1.6%   160.7 ->  154.0k instr  RESULTS CHANGED  -     relabel corners along zigzag lines
+ 18.31 ->  18.13 us/game   +1.5%   160.7 ->  154.0k instr  RESULTS CHANGED  KEPT  relabel corners along zigzag lines

@@ -89,7 +89,7 @@ struct Derived {
     rate: F8,
     inv: F8,
     /// value of one more building on each corner, given what the player already produces
-    val: [f32; 56],
+    val: [f32; 64],
     /// corners first reached at each road distance
     level: [u64; 5],
     /// edges the search actually used: only losing one of these can change the result
@@ -110,10 +110,10 @@ struct Derived {
     pts: u8,
     pips: Cards,
     ratio: Cards,
-    first: [u8; 54],
+    first: [u8; 64],
 }
-const D0: Derived = Derived { rate: F8::ZERO, inv: F8::ZERO, val: [0.0; 56], level: [0; 5], tree: 0, visited: 0, site_v: [0.0; 4], site_n: [NONE; 4], site_e: [NONE; 4], city_v: 0.0, city_n: 0,
-    site_key: NONE, city_ok: false, val_ok: false, reach_ok: false, ports: 0, pts: 0, pips: Cards(0), ratio: Cards::new([4; 5]), first: [NONE; 54] };
+const D0: Derived = Derived { rate: F8::ZERO, inv: F8::ZERO, val: [0.0; 64], level: [0; 5], tree: 0, visited: 0, site_v: [0.0; 4], site_n: [NONE; 4], site_e: [NONE; 4], city_v: 0.0, city_n: 0,
+    site_key: NONE, city_ok: false, val_ok: false, reach_ok: false, ports: 0, pts: 0, pips: Cards(0), ratio: Cards::new([4; 5]), first: [NONE; 64] };
 
 #[derive(Clone, Copy)]
 struct Target { goal: Goal, dist: u8, edge: u8, cost: Cards }
@@ -253,11 +253,11 @@ impl<'a> Sim<'a> {
         let d = &mut self.d[p];
         if d.val_ok { return; }
         d.val_ok = true;
-        let mut v = [0f32; 56];
+        let mut v = [0f32; 64];
         for i in 0..5 {
             let w = RW[i] * (1.0 + st * 0.3 / (0.3 + d.rate.0[i]));
             let c = &self.b.cnt_soa[i];
-            for n in 0..56 { v[n] += c[n] * w; }
+            for n in 0..64 { v[n] += c[n] * w; }
         }
         d.val = v;
     }

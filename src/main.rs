@@ -105,8 +105,8 @@ fn play(st: &Setup, c: &Cfg, base: &Sim, rates: &[[f32; 5]; 4], dealt: Option<&S
 fn corner(t: &Topo, x: &str) -> usize { let (h, c) = x.split_once(':').expect("hex:corner"); t.hex_nodes[h.parse::<usize>().unwrap()][CORNERS.iter().position(|k| *k == c).unwrap_or_else(|| panic!("bad corner {x}"))] as usize }
 fn side(t: &Topo, x: &str) -> usize { let (h, c) = x.split_once(':').expect("hex:side"); t.hex_edges[h.parse::<usize>().unwrap()][SIDES.iter().position(|k| *k == c).unwrap_or_else(|| panic!("bad side {x}"))] as usize }
 
-fn blank(np: usize) -> State {
-    State { np: np as u8, sett: [0; 4], city: [0; 4], roads: [0; 4], all_roads: 0, occ: 0, blocked: 0, hand: [Cards(0); 4], bank: Cards::new([19; 5]), dev: [Cards(0); 4], fresh: Cards(0), deck: [0; 25], deck_n: 0,
+fn blank(t: &Topo, np: usize) -> State {
+    State { np: np as u8, sett: [0; 4], city: [0; 4], roads: [0; 4], all_roads: 0, occ: 0, blocked: !t.valid, hand: [Cards(0); 4], bank: Cards::new([19; 5]), dev: [Cards(0); 4], fresh: Cards(0), deck: [0; 25], deck_n: 0,
         knights: [0; 4], road_len: [0; 4], road_own: NONE, army_own: NONE, robber: 0, want: [Cards(0); 4], dev_used: false }
 }
 
@@ -143,7 +143,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
         }
     }
     b.finish(t);
-    let mut s = blank(names.len());
+    let mut s = blank(t, names.len());
     s.robber = if robber == NONE { b.res.iter().position(|r| *r == 5).unwrap_or(0) as u8 } else { robber };
     for p in 0..4 { s.hand[p] = Cards::new(hand[p]); s.dev[p] = Cards::new(dev[p]); } s.knights = knights;
     for i in 0..5 { s.bank.sub(i, (0..names.len()).map(|p| hand[p][i]).sum::<u8>()); }
@@ -177,7 +177,7 @@ fn random_board(t: &Topo, r: &mut Rng) -> Board {
 fn random_setup(t: &Topo, seed: u64, np: usize) -> Setup {
     let mut r = Rng::new(seed, 9);
     let b = random_board(t, &mut r);
-    let mut s = blank(np);
+    let mut s = blank(t, np);
     for c in 0..5 { for _ in 0..DEV_FULL[c] { s.deck[s.deck_n as usize] = c as u8; s.deck_n += 1; } }
     s.robber = b.res.iter().position(|x| *x == 5).unwrap() as u8;
     Setup { b, s, rules: Rules { distance: true, accept: 0.5, vp_to_win: 10 }, names: (0..np).map(|p| format!("p{p}")).collect(), hero: 0, first: 0, rolled: false, unknown: [0; 4], empty: true }
@@ -192,7 +192,7 @@ fn plan_name(t: &Topo, b: &Board, p: &[Goal]) -> String { if p.is_empty() { "fre
 fn reachable(t: &Topo, st: &Setup, rules: Rules, max: u8) -> Vec<(u8, u8)> {
     let s = &st.s; let p = st.hero;
     let mine = s.sett[p] | s.city[p];
-    let mut blocked = s.occ;
+    let mut blocked = s.occ | !t.valid;
     if rules.distance { for n in 0..NN { if s.occ >> n & 1 == 1 { blocked |= t.nbr[n]; } } }
     let mut d = [NONE; NN];
     let mut q = vec![];
@@ -394,7 +394,7 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
     let id = |_: &mut Cfg| {};
     wi("as entered", st, &id, &mut o, &mut games);
     for ac in [0.0, 0.25, 0.8] { let mut s2 = st.clone(); s2.rules.accept = ac; wi(&format!("trade acceptance {ac}"), &s2, &id, &mut o, &mut games); }
-    { let mut s2 = st.clone(); s2.rules.distance = !s2.rules.distance; s2.s.blocked = s2.s.occ; if s2.rules.distance { for n in 0..NN { if s2.s.occ >> n & 1 == 1 { s2.s.blocked |= t.nbr[n]; } } } wi(if s2.rules.distance { "distance rule on" } else { "adjacent settlements allowed (same plan)" }, &s2, &id, &mut o, &mut games); }
+    { let mut s2 = st.clone(); s2.rules.distance = !s2.rules.distance; s2.s.blocked = s2.s.occ | !t.valid; if s2.rules.distance { for n in 0..NN { if s2.s.occ >> n & 1 == 1 { s2.s.blocked |= t.nbr[n]; } } } wi(if s2.rules.distance { "distance rule on" } else { "adjacent settlements allowed (same plan)" }, &s2, &id, &mut o, &mut games); }
     { let mut s2 = st.clone(); if s2.s.knights[h] > 0 { s2.s.knights[h] -= 1; s2.s.dev[h].add(0, 1); wi("your knight is still in hand", &s2, &id, &mut o, &mut games); } }
     if np == 3 { let mut s2 = st.clone(); let (a, c) = ((h + 1) % 3, (h + 2) % 3); macro_rules! sw { ($($f:ident),*) => { $( s2.s.$f.swap(a, c); )* } } sw!(sett, city, roads, hand, dev, knights, road_len, want); s2.unknown.swap(a, c); if s2.s.road_own == a as u8 { s2.s.road_own = c as u8 } else if s2.s.road_own == c as u8 { s2.s.road_own = a as u8 } if s2.s.army_own == a as u8 { s2.s.army_own = c as u8 } else if s2.s.army_own == c as u8 { s2.s.army_own = a as u8 } wi("opponents play in the other order", &s2, &id, &mut o, &mut games); }
     for (n, f) in [("opponents who love roads", 0), ("opponents who love dev cards", 1), ("opponents who rush cities", 2), ("careless opponents", 3)] {
@@ -482,6 +482,31 @@ fn main() {
                 }
                 println!("{th} thread(s): {:7.0} games/s, {:6.2} us per game, fingerprint {hash:016x}", 1.0 / best, best * 1e6 * th as f64);
             }
+        }
+        Some("tick") => {
+            // Tiny benchmark for A/B runs: many short single-thread passes, print the fastest (ns per game) and a fingerprint.
+            let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
+            let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![] };
+            let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, st.hero, &c.plan);
+            let rates = [base.rate(0), base.rate(1), base.rate(2), base.rate(3)];
+            let (mut best, mut hash) = (f64::MAX, 0);
+            let games: u64 = opt("--games").map_or(1024, |x| x.parse().unwrap());
+            for _ in 0..opt("--reps").map_or(12, |x| x.parse().unwrap()) {
+                let mut r = Acc::new();
+                let tm = Instant::now();
+                for g in 0..games { play(&st, &c, &base, &rates, None, g, false, &mut r, false); }
+                best = best.min(tm.elapsed().as_secs_f64() / games as f64);
+                hash = r.win.iter().chain(&r.len).chain(&r.vp).fold(0xcbf29ce484222325u64, |h, x| (h ^ x).wrapping_mul(0x100000001b3));
+            }
+            println!("{:.1} {hash:016x}", best * 1e9);
+        }
+        Some("copy") => {
+            // What does starting a game from the shared template cost?
+            let st = parse(&t, &std::fs::read_to_string(&a[2]).unwrap());
+            let base = Sim::new(&t, &st.b, st.rules, [Style::DEFAULT; 4], st.s, 0, st.hero, &[]);
+            let tm = Instant::now(); let mut x = 0u64;
+            for g in 0..5_000_000u64 { let mut m = std::hint::black_box(base); m.seed(g); x ^= std::hint::black_box(&m).dice.0; }
+            println!("Sim {} bytes, State {} bytes, copy + seed {:.0} ns ({x:x})", std::mem::size_of::<Sim>(), std::mem::size_of::<State>(), tm.elapsed().as_secs_f64() * 1e9 / 5e6);
         }
         Some("tune") => tune(&t, opt("--iters").map_or(20, |x| x.parse().unwrap())),
         _ => eprintln!("catan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | tune [--iters N]"),

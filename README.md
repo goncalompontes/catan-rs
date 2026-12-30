@@ -1,33 +1,93 @@
-# catan: fast Catan simulator and strategy finder
+# catan-rs
+
+A fast simulator for the board game Catan that searches for a good strategy from any position.
+
+Describe the board, the pieces and your hand in a small text file. It plays the position out hundreds of
+thousands of times, tries many plans, and reports which ones win most often against its bots.
+
+About 140,000 full games per second on a 2-core 2.1 GHz Xeon (roughly 13 µs per game per core).
+
+## Use
 
     cargo build --release
-    target/release/catan analyze boards/mesa.txt --quick          # about 10 s on 2 cores (--scale 0.05: 3 s, rougher)
+    target/release/catan analyze boards/mesa.txt --quick          # about 10 s on 2 cores
     target/release/catan analyze boards/mesa.txt --json out.json  # full report, about 1 min
     target/release/catan bench boards/mesa.txt
     target/release/catan selftest
     target/release/catan tune --iters 30                          # re-tune the bots by self-play
 
-## Describing a board
-See `boards/mesa.txt`. Hexes are numbered 0-18 column by column (3,4,5,4,3), left to right, top to bottom,
-flat side up. `7:SE` is the south-east corner of hex 7, `7:N` its north side.
-`hand red ?3` means three unknown cards. `dev blue knight 1` puts a knight in hand; `knights blue 1` means played.
-`longest red` breaks a tie for longest road. With no settlements entered, `analyze` ranks opening spots instead.
+The build targets the CPU it runs on. AVX2 is used where available, with plain Rust everywhere else.
 
 ## The report
-Plan search (beam search with successive halving, winners re-tested on fresh games), best first target,
-timeline, how wins happen, robber moves, value of each card, 1:1 trades, exact build odds, what-ifs.
+
+- Best plans, found by beam search and re-tested on fresh games
+- Best first target
+- Timeline: average points per round, and when each step is reached
+- How the wins happen
+- Where to move the robber and whom to steal from
+- What one more card of each kind is worth, and which 1:1 trades help
+- Exact odds of affording each build, by dynamic programming
+- What-ifs: other trade habits, opponent styles and rules
+
+For example, from `boards/mesa.txt`:
+
+    == PLANS, re-tested on up to 149952 fresh games each ==
+     1.16% ±0.05  settle [ore 10 / sheep 8 / brick port] > city [brick 4 / wheat 3 / wood 11] > largest army > ...
+     0.81% ±0.05  (free play (bot decides))
+     0.05% ±0.05  (longest road first)
+
+(Blue is far behind in that position.)
+
+## Describing a board
+
+`boards/mesa.txt` is a game in progress, `boards/mesa_coladas.txt` is the same game with adjacent settlements
+allowed, and `boards/vazio.txt` is an empty board, for which `analyze` ranks first settlements instead.
+
+Hexes are numbered 0-18 column by column (3, 4, 5, 4, 3), left to right, top to bottom, flat side up.
+`7:SE` is the south-east corner of hex 7, and `7:N` is its north side.
+
+| Line | Meaning |
+|---|---|
+| `hexes O5 W2 S6 ...` | L wood, B brick, S sheep, W wheat, O ore, D desert, each with its number |
+| `port 7:N 3:1` | port on a side; `sheep`, `ore` and so on for 2:1 ports |
+| `settle blue 7:SE` | also `city` and `road` |
+| `hand blue wood 0 brick 1 ...` | your cards |
+| `hand red ?3` | three unknown cards |
+| `knights blue 1` | knights already played |
+| `dev blue knight 1` | development cards in hand |
+| `robber 10` | hex with the robber |
+| `distance off` | allow adjacent settlements |
 
 ## Limits
-Win rates are against these bots, not people. Trades are 1:1 with a fixed acceptance rate.
-Bots use hidden hands only for Monopoly and for judging whether a trade partner has a card. Plans are ordered goals, so the
-result is the best plan found, not a proof of optimal play.
+
+- Win rates are against these bots, not people. Trust the ranking more than the percentages.
+- The result is the best plan found, not a proof of optimal play.
+- Player trades are 1:1 with a fixed acceptance rate.
+- The bots see other hands only when playing Monopoly and when checking what a trade partner holds or needs.
+
+## How it is fast
+
+- A hand is one `u64` with a byte per resource; pieces are bitboards.
+- Corners are numbered along the board's zigzag lines, so neighbours are always `±1` and `±11`
+  and the whole board can be searched with a few shifts.
+- All build options are priced at once with AVX2.
+- Derived values are cached and rebuilt only when a change can affect them. No heap allocation during a game.
+- Games run in parallel with Rayon.
+
+The state fits in L1, so instructions and unpredictable branches matter more than cache misses.
 
 ## Working on speed
-    ./ab.sh "what I changed"        # ~5 s plus compile: paired timing, instruction count (needs valgrind), identical-results check, log
+
+    ./ab.sh "what I changed"        # paired timing, instruction count (needs valgrind), same-results check, log
     ./ab.sh "what I changed" keep   # also make it the new best, if faster and identical
     ./prof.sh                       # instructions by function and line
     ./branches.sh                   # mispredicted branches by line (run prof.sh first)
     ./pgo.sh                        # profile-guided build
-`bench.log` has every experiment so far, including the ones that failed.
-`--features portable` builds the plain-Rust kernels; they must give the same fingerprint as the AVX2 ones.
-The state fits in L1, so instructions and unpredictable branches matter, not cache misses.
+
+`bench.log` lists the experiments so far, including the ones that failed.
+`selftest` checks the rules after every turn of thousands of random games, and prints a fingerprint of all results.
+`--features portable` builds the plain-Rust kernels, which must give the same fingerprint.
+
+---
+
+An unofficial fan project, not affiliated with or endorsed by Catan GmbH or Catan Studio.

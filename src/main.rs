@@ -1,11 +1,11 @@
-mod board; mod game; mod rng; mod mind; mod odds; mod simd;
+mod advise; mod board; mod game; mod live; mod rng; mod mind; mod odds; mod rehearse; mod simd;
 use board::*; use game::*; use mind::*; use rng::Rng; use simd::Cards;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::time::Instant;
 
 #[derive(Clone)]
-struct Setup { b: Board, s: State, rules: Rules, names: Vec<String>, hero: usize, first: usize, rolled: bool, unknown: [u8; 4], unknown_dev: [u8; 4], empty: bool }
+pub struct Setup { played: [u8; 5], b: Board, s: State, rules: Rules, names: Vec<String>, hero: usize, first: usize, rolled: bool, unknown: [u8; 4], unknown_dev: [u8; 4], empty: bool }
 
 /// Who sits across the table.
 #[derive(Clone, Copy, PartialEq)]
@@ -140,8 +140,19 @@ fn play(st: &Setup, c: &Cfg, base: &Sim, rates: &[[f32; 5]; 4], dealt: Option<&S
 }
 
 // ---------------------------------------------------------------- input
-fn corner(t: &Topo, x: &str) -> usize { let (h, c) = x.split_once(':').expect("hex:corner"); t.hex_nodes[h.parse::<usize>().unwrap()][CORNERS.iter().position(|k| *k == c).unwrap_or_else(|| panic!("bad corner {x}"))] as usize }
-fn side(t: &Topo, x: &str) -> usize { let (h, c) = x.split_once(':').expect("hex:side"); t.hex_edges[h.parse::<usize>().unwrap()][SIDES.iter().position(|k| *k == c).unwrap_or_else(|| panic!("bad side {x}"))] as usize }
+fn place(x: &str, names: &[&str; 6], what: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("'{x}' is not a {what}: write hex:{what}, for example 7:{}. Options: {}", names[1], names.join(" "));
+    let (h, c) = x.split_once(':').ok_or_else(bad)?;
+    let h: usize = h.parse().map_err(|_| bad())?;
+    if h >= NH { return Err(format!("hexes are numbered 0 to 18, not {h}")); }
+    Ok((h, names.iter().position(|k| *k == c).ok_or_else(bad)?))
+}
+pub fn corner_of(t: &Topo, x: &str) -> Result<usize, String> { place(x, &CORNERS, "corner").map(|(h, c)| t.hex_nodes[h][c] as usize) }
+pub fn side_of(t: &Topo, x: &str) -> Result<usize, String> { place(x, &SIDES, "side").map(|(h, c)| t.hex_edges[h][c] as usize) }
+/// Stop with a plain message instead of a crash report.
+fn quit(e: String) -> ! { eprintln!("error: {e}"); std::process::exit(2) }
+fn corner(t: &Topo, x: &str) -> usize { corner_of(t, x).unwrap_or_else(|e| quit(e)) }
+fn side(t: &Topo, x: &str) -> usize { side_of(t, x).unwrap_or_else(|e| quit(e)) }
 
 fn blank(t: &Topo, np: usize) -> State {
     State { np: np as u8, sett: [0; 4], city: [0; 4], roads: [0; 4], all_roads: 0, occ: 0, blocked: !t.valid, hand: [Cards(0); 4], bank: Cards::new([19; 5]), dev: [Cards(0); 4], fresh: Cards(0), deck: [0; 25], deck_n: 0,
@@ -155,11 +166,11 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     let (mut hero, mut first, mut rolled) = (String::new(), String::new(), false);
     let (mut se, mut ci, mut ro): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) = (vec![], vec![], vec![]);
     let mut hand = [[0u8; 5]; 4]; let mut unknown = [0u8; 4]; let mut knights = [0u8; 4]; let mut dev = [[0u8; 5]; 4]; let mut unknown_dev = [0u8; 4];
-    let mut robber = NONE; let mut road_own = NONE;
+    let mut robber = NONE; let mut road_own = NONE; let mut played = [0u8; 5];
     for line in txt.lines() {
         let line = line.split('#').next().unwrap().trim(); if line.is_empty() { continue; }
         let w: Vec<&str> = line.split_whitespace().collect();
-        let who = |n: &Vec<String>| n.iter().position(|x| x == w[1]).unwrap_or_else(|| panic!("unknown player {}", w[1]));
+        let who = |n: &Vec<String>| n.iter().position(|x| x == w[1]).unwrap_or_else(|| quit(format!("unknown player {} in: {line}", w[1])));
         match w[0] {
             "players" => names = w[1..].iter().map(|x| x.to_string()).collect(),
             "hero" => hero = w[1].into(),
@@ -172,12 +183,13 @@ fn parse(t: &Topo, txt: &str) -> Setup {
             "hand" => { let p = who(&names); if let Some(k) = w[2].strip_prefix('?') { unknown[p] = k.parse().unwrap(); } else { for c in w[2..].chunks(2) { hand[p][RES.iter().position(|r| *r == c[0]).unwrap()] = c[1].parse().unwrap(); } } }
             "knights" => knights[who(&names)] = w[2].parse().unwrap(),
             "dev" => { let p = who(&names); if let Some(k) = w[2].strip_prefix('?') { unknown_dev[p] = k.parse().unwrap(); } else { for c in w[2..].chunks(2) { dev[p][["knight", "vp", "roads", "plenty", "monopoly"].iter().position(|r| *r == c[0]).unwrap()] = c[1].parse().unwrap(); } } }
+            "played" => for c in w[1..].chunks(2) { played[["knight", "vp", "roads", "plenty", "monopoly"].iter().position(|r| *r == c[0]).unwrap_or_else(|| quit(format!("unknown card in: {line}")))] = c[1].parse().unwrap(); },
             "longest" => road_own = who(&names) as u8,
             "robber" => robber = w[1].parse().unwrap(),
             "distance" => rules.distance = w[1] == "on",
             "accept" => rules.accept = w[1].parse().unwrap(),
             "win" => rules.vp_to_win = w[1].parse().unwrap(),
-            k => panic!("unknown line: {k}"),
+            k => quit(format!("unknown line in the position: {k}")),
         }
     }
     b.finish(t);
@@ -186,6 +198,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     for p in 0..4 { s.hand[p] = Cards::new(hand[p]); s.dev[p] = Cards::new(dev[p]); } s.knights = knights;
     for i in 0..5 { s.bank.sub(i, (0..names.len()).map(|p| hand[p][i]).sum::<u8>()); }
     let mut left = DEV_FULL;
+    for c in 1..5 { left[c] -= played[c]; }
     for p in 0..names.len() { left[KNIGHT] -= knights[p]; for c in 0..5 { left[c] -= dev[p][c]; } }
     for c in 0..5 { for _ in 0..left[c] { s.deck[s.deck_n as usize] = c as u8; s.deck_n += 1; } }
     if let Some(p) = (0..names.len()).find(|p| knights[*p] >= 3) { let m = (0..names.len()).max_by_key(|q| knights[*q]).unwrap_or(p); s.army_own = m as u8; }
@@ -196,7 +209,7 @@ fn parse(t: &Topo, txt: &str) -> Setup {
     if road_own != NONE { m.s.road_own = road_own; }
     let s = m.s;
     let id = |x: &str| names.iter().position(|n| n == x).unwrap_or(0);
-    Setup { empty: se.is_empty() && ci.is_empty(), hero: id(&hero), first: id(&first), rolled, unknown, unknown_dev, s, rules, b, names }
+    Setup { played, empty: se.is_empty() && ci.is_empty(), hero: id(&hero), first: id(&first), rolled, unknown, unknown_dev, s, rules, b, names }
 }
 
 fn random_board(t: &Topo, r: &mut Rng) -> Board {
@@ -212,23 +225,22 @@ fn random_board(t: &Topo, r: &mut Rng) -> Board {
     b.finish(t);
     b
 }
-fn random_setup(t: &Topo, seed: u64, np: usize) -> Setup {
+pub fn random_setup(t: &Topo, seed: u64, np: usize) -> Setup {
     let mut r = Rng::new(seed, 9);
     let b = random_board(t, &mut r);
     let mut s = blank(t, np);
     for c in 0..5 { for _ in 0..DEV_FULL[c] { s.deck[s.deck_n as usize] = c as u8; s.deck_n += 1; } }
     s.robber = b.res.iter().position(|x| *x == 5).unwrap() as u8;
-    Setup { b, s, rules: Rules { distance: true, accept: 0.5, vp_to_win: 10 }, names: (0..np).map(|p| format!("p{p}")).collect(), hero: 0, first: 0, rolled: false, unknown: [0; 4], unknown_dev: [0; 4], empty: true }
+    Setup { played: [0; 5], b, s, rules: Rules { distance: true, accept: 0.5, vp_to_win: 10 }, names: (0..np).map(|p| format!("p{p}")).collect(), hero: 0, first: 0, rolled: false, unknown: [0; 4], unknown_dev: [0; 4], empty: true }
 }
 
 // ---------------------------------------------------------------- strategy search
 fn goal_name(t: &Topo, b: &Board, g: &Goal) -> String {
     match g { Goal::Settle(n) => format!("settle [{}]", b.node_name(t, *n as usize)), Goal::City(n) => format!("city [{}]", b.node_name(t, *n as usize)), Goal::Road => "longest road".into(), Goal::Army => "largest army".into(), Goal::Dev => "1 dev card".into() }
 }
-fn plan_name(t: &Topo, b: &Board, p: &[Goal]) -> String { if p.is_empty() { "free play".into() } else { p.iter().map(|g| goal_name(t, b, g)).collect::<Vec<_>>().join(" > ") } }
+pub fn plan_name(t: &Topo, b: &Board, p: &[Goal]) -> String { if p.is_empty() { "free play".into() } else { p.iter().map(|g| goal_name(t, b, g)).collect::<Vec<_>>().join(" > ") } }
 
-fn reachable(t: &Topo, st: &Setup, rules: Rules, max: u8) -> Vec<(u8, u8)> {
-    let s = &st.s; let p = st.hero;
+pub fn reachable(t: &Topo, s: &State, p: usize, rules: Rules, max: u8) -> Vec<(u8, u8)> {
     let mine = s.sett[p] | s.city[p];
     let mut blocked = s.occ | !t.valid;
     if rules.distance { for n in 0..NN { if s.occ >> n & 1 == 1 { blocked |= t.nbr[n]; } } }
@@ -242,7 +254,7 @@ fn reachable(t: &Topo, st: &Setup, rules: Rules, max: u8) -> Vec<(u8, u8)> {
 
 fn search(t: &Topo, st: &Setup, base: &Cfg, scale: f64, depth: usize, log: bool) -> Vec<(Vec<Goal>, f64, u64)> {
     let h = st.hero;
-    let spots = reachable(t, st, base.rules, 3);
+    let spots = reachable(t, &st.s, st.hero, base.rules, 3);
     let own: Vec<u8> = (0..NN as u8).filter(|n| st.s.sett[h] >> n & 1 == 1).collect();
     let mut beam: Vec<Vec<Goal>> = vec![vec![]];
     let mut all: Vec<(Vec<Goal>, f64, u64)> = vec![];
@@ -315,7 +327,7 @@ fn analyze(t: &Topo, st: &Setup, scale: f64, json: Option<&str>) {
         let same = |a: &Vec<Goal>, b: &Vec<Goal>| a.iter().zip(b).all(|(x, y)| x == y);
         if let Some(q) = finals.iter_mut().find(|q| same(q, &f.0)) { if f.0.len() < q.len() && f.1 >= found[0].1 - 0.0005 { *q = f.0.clone(); } } else { finals.push(f.0.clone()); }
     }
-    let spots = reachable(t, st, st.rules, 3);
+    let spots = reachable(t, &st.s, st.hero, st.rules, 3);
     let best_spot = found.iter().find_map(|f| f.0.iter().find(|g| matches!(g, Goal::Settle(_))).copied());
     let mut named: Vec<(String, Vec<Goal>)> = vec![("free play (bot decides)".into(), vec![]), ("longest road first".into(), vec![Goal::Road]), ("largest army first".into(), vec![Goal::Army])];
     if let Some(s) = best_spot { named.push(("best spot, then longest road".into(), vec![s, Goal::Road])); named.push(("best spot, then largest army".into(), vec![s, Goal::Army])); if let Goal::Settle(n) = s { named.push(("best spot, city there, army".into(), vec![s, Goal::City(n), Goal::Army])); } }
@@ -494,12 +506,74 @@ fn tune(t: &Topo, iters: usize) {
     println!("{:?}\nvs default: {:.3} (1.0 = even)", cur, eval(cur, Style::DEFAULT, 9 << 40));
 }
 
+/// The whole board as JSON, for drawing: corners, sides and hexes with their codes and flat coordinates, and who is where.
+fn pieces(t: &Topo, g: &live::Game) -> String {
+    let xy = |p: (i32, i32)| format!("[{:.4},{:.4}]", p.0 as f64 * 0.5, p.1 as f64 * 0.8660254);
+    let mut o = String::from("{\"hexes\":[");
+    for h in 0..NH { let _ = write!(o, "{}{{\"id\":{h},\"name\":\"{}\",\"xy\":{}}}", if h > 0 { "," } else { "" }, g.st.b.hex_name(h), xy(t.hex_xy[h])); }
+    o += "],\"corners\":[";
+    let s = &g.sim.s;
+    let mut c = "";
+    for n in 0..NN { if t.valid >> n & 1 == 0 { continue; } let who = (0..g.np()).find(|p| (s.sett[*p] | s.city[*p]) >> n & 1 == 1); let _ = write!(o, "{c}{{\"code\":\"{}\",\"name\":\"{}\",\"xy\":{},\"who\":{},\"what\":{}}}", advise::corner_code(t, n), g.st.b.node_name(t, n), xy(t.node_xy[n]), who.map_or("null".into(), |p| format!("\"{}\"", g.name(p))), who.map_or("null", |p| if s.city[p] >> n & 1 == 1 { "\"city\"" } else { "\"settle\"" })); c = ","; }
+    o += "],\"sides\":[";
+    c = "";
+    for e in 0..NE { if t.all_edges >> e & 1 == 0 { continue; } let [a, b] = t.edge_nodes[e]; let who = (0..g.np()).find(|p| s.roads[*p] >> e & 1 == 1); let _ = write!(o, "{c}{{\"code\":\"{}\",\"ends\":[{},{}],\"who\":{}}}", advise::side_code(t, e), xy(t.node_xy[a as usize]), xy(t.node_xy[b as usize]), who.map_or("null".into(), |p| format!("\"{}\"", g.name(p)))); c = ","; }
+    let _ = write!(o, "],\"robber\":{},\"players\":[{}]}}\n", s.robber, g.st.names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(","));
+    o
+}
+
 fn main() {
     let t = Topo::new();
     let a: Vec<String> = std::env::args().collect();
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     match a.get(1).map(|s| s.as_str()) {
         Some("analyze") => { let st = parse(&t, &std::fs::read_to_string(&a[2]).expect("board file")); analyze(&t, &st, if a.iter().any(|x| x == "--quick") { 0.2 } else { opt("--scale").map_or(1.0, |x| x.parse().unwrap()) }, opt("--json").as_deref()); }
+        // following a real game: a file with the position, a line `log`, and what happened since
+        Some(cmd @ ("show" | "do" | "undo" | "advise" | "answer" | "pieces")) => {
+            let file = a.get(2).unwrap_or_else(|| quit(format!("catan {cmd} <game file>")));
+            let txt = std::fs::read_to_string(file).unwrap_or_else(|e| quit(format!("{file}: {e}")));
+            let (head, mut log) = live::split(&txt);
+            let st = parse(&t, &head);
+            let secs: f64 = opt("--secs").map_or(8.0, |x| x.parse().unwrap_or(8.0));
+            let write = |log: &[String]| {
+                // replace the file in one step, so a crash can never leave half a game
+                let tmp = format!("{file}.tmp");
+                std::fs::write(&tmp, format!("{}log\n{}{}", head, log.join("\n"), if log.is_empty() { "" } else { "\n" })).and_then(|_| std::fs::rename(&tmp, file)).unwrap_or_else(|e| quit(e.to_string()));
+            };
+            match cmd {
+                "undo" => { let n = a.get(3).and_then(|x| x.parse().ok()).unwrap_or(1).min(log.len()); let gone = log.split_off(log.len() - n); let g = live::replay(&t, &st, &log).unwrap_or_else(|e| quit(e)); write(&log); println!("removed: {}\n{}", gone.join(" | "), advise::status(&g)); }
+                "do" => {
+                    let mut g = live::replay(&t, &st, &log).unwrap_or_else(|e| quit(e));
+                    let events: Vec<String> = a[3..].iter().flat_map(|x| x.split(';')).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    if events.is_empty() { quit("nothing to log: catan do game.txt \"roll 8\" \"end\"".into()); }
+                    g.warnings.clear();
+                    for e in &events { if let Err(x) = g.apply(e) { quit(format!("'{e}': {x}\nNothing was saved.")); } }
+                    log.extend(events);
+                    write(&log);
+                    print!("{}", advise::status(&g));
+                }
+                _ => {
+                    let g = live::replay(&t, &st, &log).unwrap_or_else(|e| quit(e));
+                    match cmd {
+                        "show" => print!("{}", advise::status(&g)),
+                        "advise" => print!("{}", advise::advise(&g, secs, !a.iter().any(|x| x == "--short"))),
+                        "answer" => { let w: Vec<&str> = a[3..].iter().take_while(|x| !x.starts_with("--")).flat_map(|x| x.split_whitespace()).collect(); print!("{}", advise::answer(&g, &w, secs * 0.5).unwrap_or_else(|e| quit(e))); }
+                        _ => print!("{}", pieces(&t, &g)),
+                    }
+                }
+            }
+        }
+        Some("rehearse") => {
+            let games = opt("--games").map_or(200, |x| x.parse().unwrap());
+            let np = opt("--players").map_or(3, |x| x.parse().unwrap());
+            let think = opt("--secs").map_or(0.0, |x| x.parse().unwrap());
+            let tm = Instant::now();
+            let y = rehearse::rehearse(&t, games, np, think, opt("--seed").map_or(1, |x| x.parse().unwrap()));
+            let p = y.wins as f64 / y.games as f64;
+            println!("{} games, {np} players: seat won {:.1}% ±{:.1} (fair share {:.0}%), {} events and {:.0} rounds per game, {} questions per game, {:.0}s", y.games, 100.0 * p, 196.0 * (p * (1.0 - p) / y.games as f64).sqrt(), 100.0 / np as f64, y.events / y.games, y.rounds as f64 / y.games as f64, y.asked / y.games, tm.elapsed().as_secs_f64());
+            println!("an opponent's exact hand was known with {:.0}% confidence on average", 100.0 * y.sure / y.sure_n.max(1) as f64);
+            if a.iter().any(|x| x == "--log") { println!("{}", y.logs.join("\n")); }
+        }
         Some("selftest") => {
             let n: u64 = opt("--games").map_or(20000, |x| x.parse().unwrap()); let tm = Instant::now();
             let a = (0..n).into_par_iter().fold(Acc::new, |mut a, i| { let mut st = random_setup(&t, i, 2 + (i % 3) as usize); st.rules.distance = i % 5 != 0; st.hero = 9; let c = Cfg { plan: vec![], style: [Style::DEFAULT; 4], rules: st.rules, force: vec![], crowd: Crowd::Mixed }; let base = Sim::new(&t, &st.b, c.rules, c.style, st.s, 0, 9, &[]); play(&st, &c, &base, &[[0.0; 5]; 4], None, i, true, &mut a, true); a }).reduce(Acc::new, Acc::add);
@@ -570,6 +644,6 @@ fn main() {
             println!("Sim {} bytes, State {} bytes, copy + seed {:.0} ns ({x:x})", std::mem::size_of::<Sim>(), std::mem::size_of::<State>(), tm.elapsed().as_secs_f64() * 1e9 / 5e6);
         }
         Some("tune") => tune(&t, opt("--iters").map_or(20, |x| x.parse().unwrap())),
-        _ => eprintln!("catan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | people [--players N] | tune [--iters N]"),
+        _ => eprintln!("catan advise|show|pieces <game.txt> | do <game.txt> \"event\" ... | undo <game.txt> [n] | answer <game.txt> <player> gives <cards> wants <cards>\ncatan analyze <board.txt> [--quick | --scale N] [--json out.json] | bench <board.txt> | selftest | people [--players N] | tune [--iters N]"),
     }
 }

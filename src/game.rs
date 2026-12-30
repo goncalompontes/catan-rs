@@ -158,6 +158,38 @@ pub struct Sim<'a> {
     pub track: bool,
     pub gained: [[u16; 5]; 4],
     pub trades: u16,
+    /// the coming turn is already under way (its cards bought, offers made and dev card played still count)
+    pub resume: bool,
+    /// do not open the coming turn with a knight
+    pub hold: bool,
+    pub offers: u8,
+    /// record the first thing the policy does (see `policy_move`)
+    pub tracing: bool,
+    pub trace: Option<Move>,
+}
+
+/// One concrete thing a player can do. Used to try out moves and to follow a real game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Move {
+    Roll,
+    End,
+    Settle(u8),
+    City(u8),
+    Road(u8),
+    Buy,
+    /// give n of the first card to the bank for one of the second
+    Bank(u8, u8, u8),
+    /// ask the table for the first card, giving n of the second
+    Offer(u8, u8, u8),
+    /// swap with this player: cards given, cards received
+    Deal(u8, Cards, Cards),
+    /// hex and victim (255 = nobody)
+    Knight(u8, u8),
+    Robber(u8, u8),
+    Roads(u8, u8),
+    Plenty(u8, u8),
+    Monopoly(u8),
+    Discard(Cards),
 }
 
 /// All corners joined to `f` by a side in `e` (see the id scheme in board.rs): four shifts, whole board at once.
@@ -206,7 +238,7 @@ impl<'a> Sim<'a> {
     pub fn new(t: &'a Topo, b: &'a Board, rules: Rules, style: [Style; 4], s: State, seed: u64, hero: usize, plan: &'a [Goal]) -> Sim<'a> {
         let mut m = Sim { s, gain: [Gain([0; 4]); 13], d: [D0; 4], t, b, dice: Rng(0), rng: Rng(0), deck: Rng(0), plan, hero, plan_i: 0, rules, style,
             mind: [SHARP; 4], bel: Beliefs::NONE, grudge: [[0.0; 4]; 4], whim: F8([1.0; 8]), blur: blur(),
-            plan_done: [NONE; 12], round: 0, track: false, gained: [[0; 5]; 4], trades: 0 };
+            plan_done: [NONE; 12], round: 0, track: false, gained: [[0; 5]; 4], trades: 0, resume: false, hold: false, offers: 0, tracing: false, trace: None };
         m.seed(seed);
         m.rebuild();
         m
@@ -247,6 +279,8 @@ impl<'a> Sim<'a> {
     pub fn vis(&self, p: usize) -> u8 { self.d[p].pts }
     #[inline(always)]
     pub fn vp(&self, p: usize) -> u8 { self.d[p].pts + self.s.dev[p].get(VPC) }
+    #[inline(always)]
+    fn note(&mut self, m: Move) { if self.tracing && self.trace.is_none() { self.trace = Some(m); } }
     #[inline(always)]
     fn won(&self, p: usize) -> bool { self.vp(p) >= self.rules.vp_to_win }
     pub fn rate(&self, p: usize) -> [f32; 5] { let r = &self.d[p].rate.0; [r[0], r[1], r[2], r[3], r[4]] }
@@ -747,6 +781,11 @@ impl<'a> Sim<'a> {
 
     #[inline(never)]
     fn play_knight<const N: usize>(&mut self, p: usize) {
+        self.count_knight(p);
+        self.move_robber::<N>(p);
+    }
+    /// Reveals a knight and settles who has the largest army.
+    pub fn count_knight(&mut self, p: usize) {
         self.s.dev[p].sub(KNIGHT, 1);
         self.s.knights[p] += 1;
         self.s.dev_used = true;
@@ -757,7 +796,6 @@ impl<'a> Sim<'a> {
             self.d[p].pts += 2;
             self.s.army_own = p as u8;
         }
-        self.move_robber::<N>(p);
     }
 
     /// The offer `p` would announce to the table: (card wanted, card given, how many given).
@@ -802,6 +840,10 @@ impl<'a> Sim<'a> {
     /// Announce an offer; everyone answers; the proposer picks the least dangerous taker.
     fn player_trade<const N: usize>(&mut self, p: usize, cost: Cards, again: bool) -> bool {
         let Some((m, g, n)) = self.pick_offer::<N>(p, cost, again) else { return false };
+        self.note(Move::Offer(m as u8, g as u8, n));
+        self.offer::<N>(p, m, g, n)
+    }
+    fn offer<const N: usize>(&mut self, p: usize, m: usize, g: usize, n: u8) -> bool {
         let (mut who, mut low) = (NONE, f32::MAX);
         for q in 0..N {
             if q == p { continue; }
@@ -811,13 +853,16 @@ impl<'a> Sim<'a> {
         }
         if who == NONE { return false; }
         let q = who as usize;
-        let (give, get) = (Cards((n as u64) << (8 * g)), Cards(1 << (8 * m)));
+        self.swap::<N>(p, q, Cards((n as u64) << (8 * g)), Cards(1 << (8 * m)));
+        self.trades += 1;
+        true
+    }
+
+    fn swap<const N: usize>(&mut self, p: usize, q: usize, give: Cards, get: Cards) {
         self.s.hand[p].0 = self.s.hand[p].0 - give.0 + get.0;
         self.s.hand[q].0 = self.s.hand[q].0 - get.0 + give.0;
         self.bel.spend::<N>(p, give); self.bel.gain::<N>(p, get);
         self.bel.spend::<N>(q, get); self.bel.gain::<N>(q, give);
-        self.trades += 1;
-        true
     }
 
     /// Bank and port trades that complete `cost` exactly now. Does nothing if they cannot.
@@ -834,6 +879,7 @@ impl<'a> Sim<'a> {
         let mut h = self.s.hand[p];
         let mut bank = self.s.bank;
         let mut done = false;
+        let mut sale = Move::End;
         for m in 0..5 {
             while h.get(m) < cost.get(m) {
                 let (mut g, mut gv) = (9, i32::MIN);
@@ -843,10 +889,11 @@ impl<'a> Sim<'a> {
                     if left >= 0 { let v = left - 3 * ratio.get(i) as i32; if v > gv { gv = v; g = i; } }
                 }
                 if g == 9 || bank.get(m) == 0 { if partial { break; } return false; }
-                h.sub(g, ratio.get(g)); bank.add(g, ratio.get(g)); h.add(m, 1); bank.sub(m, 1); done = true;
+                h.sub(g, ratio.get(g)); bank.add(g, ratio.get(g)); h.add(m, 1); bank.sub(m, 1); if !done { sale = Move::Bank(g as u8, ratio.get(g), m as u8); } done = true;
             }
         }
         if done {
+            self.note(sale);
             let old = self.s.hand[p];
             self.bel.spend::<N>(p, old.minus(h));
             self.bel.gain::<N>(p, h.minus(old));
@@ -859,16 +906,17 @@ impl<'a> Sim<'a> {
     fn act<const N: usize>(&mut self, p: usize, t: &Target) -> bool {
         let h = self.s.hand[p];
         match t.goal {
-            Goal::City(n) => if h.has(C_CITY) { self.pay::<N>(p, C_CITY); self.put_city(p, n as usize); return true; },
+            Goal::City(n) => if h.has(C_CITY) { self.note(Move::City(n)); self.pay::<N>(p, C_CITY); self.put_city(p, n as usize); return true; },
             Goal::Settle(n) => {
-                if t.dist == 0 { if h.has(C_SETTLE) { self.pay::<N>(p, C_SETTLE); self.put_settle::<N>(p, n as usize); return true; } }
-                else if h.has(C_ROAD) { self.pay::<N>(p, C_ROAD); let e = self.first_road(p, n as usize); self.put_road::<N>(p, e as usize); return true; }
+                if t.dist == 0 { if h.has(C_SETTLE) { self.note(Move::Settle(n)); self.pay::<N>(p, C_SETTLE); self.put_settle::<N>(p, n as usize); return true; } }
+                else if h.has(C_ROAD) { self.pay::<N>(p, C_ROAD); let e = self.first_road(p, n as usize); self.note(Move::Road(e)); self.put_road::<N>(p, e as usize); return true; }
             }
             Goal::Road => if h.has(C_ROAD) {
                 let e = self.best_extension(p);
-                if e != NONE { self.pay::<N>(p, C_ROAD); self.put_road::<N>(p, e as usize); return true; }
+                if e != NONE { self.note(Move::Road(e)); self.pay::<N>(p, C_ROAD); self.put_road::<N>(p, e as usize); return true; }
             },
             Goal::Army | Goal::Dev => if h.has(C_DEV) && self.s.deck_n > 0 {
+                self.note(Move::Buy);
                 self.pay::<N>(p, C_DEV);
                 // deal lazily: pick a random remaining card
                 let k = self.deck.below(self.s.deck_n as u32) as usize;
@@ -889,7 +937,8 @@ impl<'a> Sim<'a> {
         if self.s.dev_used || ready.0 >> 16 == 0 { return false; }
         if ready.get(RB) > 0 && self.s.roads[p].count_ones() <= 13 && (t.dist > 0 || self.road_need(p) <= 2) {
             self.s.dev[p].sub(RB, 1); self.s.dev_used = true;
-            for _ in 0..2 {
+            let mut built = [NONE; 2];
+            for i in 0..2 {
                 let mut e = NONE;
                 if let Goal::Settle(n) = t.goal {
                     self.build_reach(p);
@@ -897,8 +946,9 @@ impl<'a> Sim<'a> {
                     if self.s.blocked >> n & 1 == 0 && d.visited >> n & 1 == 1 && d.level[0] >> n & 1 == 0 { e = self.first_road(p, n as usize); }
                 }
                 if e == NONE { e = self.best_extension(p); }
-                if e != NONE { self.put_road::<N>(p, e as usize); }
+                if e != NONE { self.put_road::<N>(p, e as usize); built[i] = e; }
             }
+            if built[0] != NONE { self.note(Move::Roads(built[0], built[1])); }
             return true;
         }
         let short = t.cost.minus(self.s.hand[p]);
@@ -910,25 +960,31 @@ impl<'a> Sim<'a> {
             let mut k = 2;
             for i in 0..5 { while k > 0 && self.s.hand[p].get(i) < t.cost.get(i) && self.s.bank.get(i) > 0 { self.s.hand[p].add(i, 1); self.s.bank.sub(i, 1); k -= 1; } }
             for i in [4, 3, 0, 1, 2] { if k > 0 && self.s.bank.get(i) > 0 { self.s.hand[p].add(i, 1); self.s.bank.sub(i, 1); k -= 1; } }
-            self.bel.gain::<N>(p, self.s.hand[p].minus(old));
+            let new = self.s.hand[p].minus(old);
+            if new.total() == 2 { let a = (0..5).find(|i| new.get(*i) > 0).unwrap(); let b = (0..5).rev().find(|i| new.get(*i) > 0).unwrap(); self.note(Move::Plenty(a as u8, b as u8)); }
+            self.bel.gain::<N>(p, new);
             return true;
         }
         if ready.get(MONO) > 0 {
             if let Some(k) = self.pick_monopoly::<N>(p, short) {
-                self.s.dev[p].sub(MONO, 1); self.s.dev_used = true;
-                let mut all = 0;
-                for q in 0..N { if q != p {
-                    let c = self.s.hand[q].get(k);
-                    self.s.hand[q].sub(k, c); self.s.hand[p].add(k, c); all += c;
-                    let left = self.s.hand[q].total();
-                    self.bel.emptied::<N>(q, k, left);
-                    if c > 0 { self.grudge[q][p] += 1.0; }
-                } }
-                self.bel.gain::<N>(p, Cards((all as u64) << (8 * k)));
+                self.note(Move::Monopoly(k as u8));
+                self.take_all::<N>(p, k);
                 return true;
             }
         }
         false
+    }
+    fn take_all<const N: usize>(&mut self, p: usize, k: usize) {
+        self.s.dev[p].sub(MONO, 1); self.s.dev_used = true;
+        let mut all = 0;
+        for q in 0..N { if q != p {
+            let c = self.s.hand[q].get(k);
+            self.s.hand[q].sub(k, c); self.s.hand[p].add(k, c); all += c;
+            let left = self.s.hand[q].total();
+            self.bel.emptied::<N>(q, k, left);
+            if c > 0 { self.grudge[q][p] += 1.0; }
+        } }
+        self.bel.gain::<N>(p, Cards((all as u64) << (8 * k)));
     }
 
     /// Which card to name for Monopoly: the missing one we believe is out there most, if it seems worth it.
@@ -989,6 +1045,81 @@ impl<'a> Sim<'a> {
         if m.slip > 0.0 { for i in 0..7 { self.whim.0[i] = 1.0 + m.slip * (2.0 * self.rng.f() - 1.0); } }
     }
 
+    /// Carries out one chosen move. The caller makes sure it is legal.
+    pub fn make(&mut self, p: usize, mv: Move) { match self.s.np { 2 => self.make_n::<2>(p, mv), 3 => self.make_n::<3>(p, mv), _ => self.make_n::<4>(p, mv) } }
+    fn make_n<const N: usize>(&mut self, p: usize, mv: Move) {
+        match mv {
+            Move::Roll => self.hold = true,
+            Move::End => {}
+            Move::Settle(n) => { self.pay::<N>(p, C_SETTLE); self.put_settle::<N>(p, n as usize); }
+            Move::City(n) => { self.pay::<N>(p, C_CITY); self.put_city(p, n as usize); }
+            Move::Road(e) => { self.pay::<N>(p, C_ROAD); self.put_road::<N>(p, e as usize); }
+            Move::Buy => { self.act::<N>(p, &Target { goal: Goal::Dev, dist: 0, cost: C_DEV }); }
+            Move::Bank(g, n, m) => {
+                let (give, get) = (Cards((n as u64) << (8 * g)), Cards(1 << (8 * m)));
+                self.s.hand[p].0 = self.s.hand[p].0 - give.0 + get.0;
+                self.s.bank.0 = self.s.bank.0 + give.0 - get.0;
+                self.bel.spend::<N>(p, give); self.bel.gain::<N>(p, get);
+            }
+            Move::Offer(m, g, n) => { self.offers += 1; self.offer::<N>(p, m as usize, g as usize, n); }
+            Move::Deal(q, give, get) => self.swap::<N>(p, q as usize, give, get),
+            Move::Knight(h, v) => { self.count_knight(p); self.rob::<N>(p, h as usize, v); }
+            Move::Robber(h, v) => self.rob::<N>(p, h as usize, v),
+            Move::Roads(a, b) => { self.s.dev[p].sub(RB, 1); self.s.dev_used = true; self.put_road::<N>(p, a as usize); if b != NONE { self.put_road::<N>(p, b as usize); } }
+            Move::Plenty(a, b) => {
+                self.s.dev[p].sub(YOP, 1); self.s.dev_used = true;
+                for k in [a, b] { if self.s.bank.get(k as usize) > 0 { self.s.hand[p].add(k as usize, 1); self.s.bank.sub(k as usize, 1); self.bel.gain::<N>(p, Cards(1 << (8 * k))); } }
+            }
+            Move::Monopoly(k) => self.take_all::<N>(p, k as usize),
+            Move::Discard(c) => self.pay::<N>(p, c),
+        }
+    }
+    /// What the bots do after a 7: discard, or move the robber.
+    pub fn bot_discard(&mut self, p: usize) { match self.s.np { 2 => self.discard::<2>(p), 3 => self.discard::<3>(p), _ => self.discard::<4>(p) } }
+    pub fn bot_robber(&mut self, p: usize) { match self.s.np { 2 => self.move_robber::<2>(p), 3 => self.move_robber::<3>(p), _ => self.move_robber::<4>(p) } }
+    /// Lets everyone settle on what they are saving for, when joining a game in progress.
+    pub fn make_plans(&mut self) {
+        for p in 0..self.s.np as usize {
+            let t = match self.s.np { 2 => self.choose::<2>(p, 0), 3 => self.choose::<3>(p, 0), _ => self.choose::<4>(p, 0) };
+            if let Some(t) = t { self.s.want[p] = t.cost; }
+        }
+    }
+    /// The first thing this player's own judgement would do for the rest of the turn (after the roll).
+    pub fn policy_move(&self, p: usize) -> Move {
+        let mut m = *self;
+        m.tracing = true;
+        m.resume = true;
+        m.turn(p, true);
+        m.trace.unwrap_or(Move::End)
+    }
+    /// The same, once the table has had enough of this turn's offers.
+    pub fn policy_without_offers(&self, p: usize) -> Move { let mut m = *self; m.rules.accept = 0.0; m.offers = 99; m.policy_move(p) }
+    pub fn produce_d(&mut self, r: usize) { match self.s.np { 2 => self.produce::<2>(r), 3 => self.produce::<3>(r), _ => self.produce::<4>(r) } }
+    /// One opening placement (settlement and road), chosen by the bot unless given.
+    pub fn draft_one(&mut self, first: usize, k: usize, corner: u8, road: u8) {
+        let np = self.s.np as usize;
+        let p = (first + if k < np { k } else { 2 * np - 1 - k }) % np;
+        let hero = std::mem::replace(&mut self.hero, p);
+        let f = [corner];
+        self.draft_range(first, k, k + 1, if corner == NONE { &[] } else { &f }, road);
+        self.hero = hero;
+    }
+    pub fn policy_robber(&self, p: usize) -> (u8, u8) { let mut m = *self; let (h, v) = match m.s.np { 2 => m.pick_robber::<2>(p), 3 => m.pick_robber::<3>(p), _ => m.pick_robber::<4>(p) }; (h as u8, v) }
+    pub fn income(&self, p: usize, r: usize) -> Cards {
+        let mut g = Cards(self.gain[r].0[p]);
+        let h = self.s.robber as usize;
+        if self.b.num[h] as usize == r && self.b.res[h] < 5 { g.sub(self.b.res[h] as usize, self.on_hex(p, h) as u8); }
+        g
+    }
+    pub fn touches(&self, p: usize, h: usize) -> bool { self.on_hex(p, h) > 0 }
+    /// Open corners where `p` could settle this moment, and sides where `p` could build a road.
+    pub fn open_corners(&mut self, p: usize) -> u64 { self.build_reach(p); self.d[p].level[0] & !self.s.blocked }
+    pub fn open_sides(&self, p: usize) -> u128 {
+        let mine = self.s.sett[p] | self.s.city[p];
+        let net = (mine | ends(self.s.roads[p])) & !(self.s.occ & !mine);
+        ((net | net >> 1) as u128 | ((net | net >> 11) as u128) << 64) & self.t.all_edges & !self.s.all_roads
+    }
+
     /// One full turn. `rolled` = the dice were already thrown this turn.
     pub fn turn(&mut self, p: usize, rolled: bool) -> bool {
         // compiled once per player count, so every loop over players has a fixed length
@@ -996,18 +1127,17 @@ impl<'a> Sim<'a> {
     }
     fn turn_n<const N: usize>(&mut self, p: usize, rolled: bool) -> bool {
         let np = N;
-        self.s.fresh = Cards(0);
-        self.s.dev_used = false;
+        if !std::mem::take(&mut self.resume) { self.s.fresh = Cards(0); self.s.dev_used = false; self.offers = 0; }
         self.new_turn::<N>(p);
         if !rolled {
-            if self.s.dev[p].get(KNIGHT) > 0 { self.play_knight::<N>(p); if self.won(p) { return true; } }
+            let hold = std::mem::take(&mut self.hold);
+            if self.s.dev[p].get(KNIGHT) > self.s.fresh.get(KNIGHT) && !self.s.dev_used && !hold { self.play_knight::<N>(p); if self.won(p) { return true; } }
             let r = self.dice.dice();
             if r == 7 {
                 for q in 0..np { if self.s.hand[q].total() > 7 { self.discard::<N>(q); } }
                 self.move_robber::<N>(p);
             } else { self.produce::<N>(r); }
         }
-        let mut offers = 0;
         let mut skip = 0u8;
         for _ in 0..24 {
             let before = self.plan_i;
@@ -1023,12 +1153,13 @@ impl<'a> Sim<'a> {
             if self.bank_trade::<N>(p, t.cost, false) { continue; }
             let mut dealt = false;
             let mut again = false;
-            while offers < self.mind[p].patience && !dealt { offers += 1; dealt = self.player_trade::<N>(p, t.cost, again); again = true; }
+            while self.offers < self.mind[p].patience && !dealt { self.offers += 1; dealt = self.player_trade::<N>(p, t.cost, again); again = true; }
             if dealt { continue; }
             // spend true surplus without delaying the main target
             let spare = self.s.hand[p].minus(t.cost);
             if spare.has(C_CITY) && self.s.sett[p] != 0 && self.s.city[p].count_ones() < 4 {
                 self.best_city(p);
+                self.note(Move::City(self.d[p].city_n));
                 self.pay::<N>(p, C_CITY); self.put_city(p, self.d[p].city_n as usize); if self.won(p) { return true; } continue;
             }
             const BUY: Target = Target { goal: Goal::Dev, dist: 0, cost: C_DEV };
@@ -1043,10 +1174,13 @@ impl<'a> Sim<'a> {
     }
 
     /// Snake-draft opening for an empty board. `force` fixes the hero's first settlement.
-    pub fn draft(&mut self, first: usize, force: &[u8]) {
+    pub fn draft(&mut self, first: usize, force: &[u8]) { self.draft_from(first, 0, force, NONE) }
+    /// The rest of the draft after `done` placements. `road` fixes the hero's next starting road.
+    pub fn draft_from(&mut self, first: usize, done: usize, force: &[u8], road: u8) { self.draft_range(first, done, 2 * self.s.np as usize, force, road) }
+    fn draft_range(&mut self, first: usize, done: usize, end: usize, force: &[u8], mut road: u8) {
         let np = self.s.np as usize;
         let mut hk = 0;
-        for i in 0..2 * np {
+        for i in done..end {
             let k = if i < np { i } else { 2 * np - 1 - i };
             let p = (first + k) % np;
             let port_w = 0.04 * self.style[p].port;
@@ -1076,6 +1210,7 @@ impl<'a> Sim<'a> {
                 v += self.rng.f();
                 if v > b { b = v; be = e; }
             }
+            if p == self.hero && road != NONE { be = std::mem::replace(&mut road, NONE); }
             if be != NONE { self.put_road_d(p, be as usize); }
             if i >= np { for &h in &self.t.node_hex[n] { if h != NONE && self.b.res[h as usize] < 5 { let r = self.b.res[h as usize] as usize; self.s.hand[p].add(r, 1); self.s.bank.sub(r, 1); self.bel.gain::<4>(p, Cards(1 << (8 * r))); } } }
         }
